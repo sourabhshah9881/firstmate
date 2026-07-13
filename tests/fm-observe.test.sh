@@ -45,6 +45,21 @@
 #   supervision
 #            (x) an armed session is supervised work: the guards and the session-start
 #                digest count it, so it survives a restart instead of dying silently
+#   poll     (y) an anomaly BETWEEN repeated identical lines still surfaces. The cmd: cursor
+#                anchored on the LAST occurrence of a short fingerprint, so in a log with
+#                repeats - the common case, and what `--ignore heartbeat` exists for - it
+#                matched too late and silently discarded everything before it. The observer
+#                went quiet on the very event it exists to catch.
+#            (z) a RECURRING identical finding wakes once and is then absorbed, while a new
+#                or changed one always wakes. Without this, a project stuck in an error loop
+#                costs a full firstmate turn every cadence period, indefinitely.
+#           (aa) a confirmed-gone process RELEASES the session: no shim, no fleet cadence,
+#                no supervision claim - but the session record and journal survive for a
+#                re-arm. It could otherwise never fire again and still hold the whole fleet
+#                on the fast cadence and demand a live watcher, forever.
+#           (bb) the matched payload is capped like the window, so an incident that matches
+#                on nearly every line cannot blow up the wake that matters most
+#           (cc) a project name that would escape state/ is refused before any path is built
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -505,3 +520,178 @@ guard_out=$(FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" "$ROOT/bin/fm-guard
 assert_not_contains "$guard_out" "WATCHER DOWN" \
   "(x) a home with nothing armed and nothing in flight must not demand a watcher"
 pass "supervision: an armed session is work that requires a live watcher, and stopping it releases that claim"
+
+# The banner must not open with "0 task(s) in flight" when an observation session is the
+# only thing riding on the absent watcher - a self-contradicting alarm.
+new_home banner
+observe arm app --source "file:$LOG" >/dev/null
+guard_out=$(FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" "$ROOT/bin/fm-guard.sh" 2>&1)
+assert_contains "$guard_out" "WATCHER DOWN" "(x) the guard must still alarm with a session armed"
+assert_not_contains "$guard_out" "0 task(s) in flight" \
+  "(x) the banner must not claim 0 tasks in flight when observation is what needs the watcher"
+assert_contains "$guard_out" "supervised work" \
+  "(x) the banner must lead with the supervised work that is actually riding on the watcher"
+pass "supervision: the watcher-down banner names supervised work, not '0 task(s) in flight'"
+
+# --- (y) an anomaly between repeated identical lines must never be dropped ----
+#
+# THE bug this whole cursor exists to not have. The cmd: cursor was the last 3 lines, and it
+# scanned the new window BACKWARDS for them - anchoring on their LAST occurrence. A log full
+# of repeats (heartbeats: the very thing --ignore is for) matches that fingerprint in several
+# places, so everything between the true cursor and the trailing match was silently thrown
+# away. An ERROR sitting between two heartbeat blocks was never emitted, never triaged, never
+# woken on: the observer went quiet on exactly the event it exists to catch.
+new_home cursorrepeats
+WINDOW="$HOME_DIR/window.txt"
+printf 'DEBUG heartbeat ok\nDEBUG heartbeat ok\nDEBUG heartbeat ok\n' > "$WINDOW"
+observe arm app --source "cmd:cat $WINDOW" --ignore 'heartbeat' >/dev/null
+
+out=$(check app)
+[ -z "$out" ] || fail "(y) an unchanged window of repeats must stay silent: got '$out'"
+
+# The window now carries an anomaly BETWEEN two identical heartbeat blocks.
+printf 'DEBUG heartbeat ok\nDEBUG heartbeat ok\nDEBUG heartbeat ok\nERROR boom\nDEBUG heartbeat ok\nDEBUG heartbeat ok\nDEBUG heartbeat ok\n' > "$WINDOW"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(y) an anomaly between repeated identical lines MUST wake: got '$out'"
+assert_contains "$out" "1 anomalies" "(y) the anomaly hidden between repeats must be counted"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "ERROR boom" "$HOME_DIR/$payload" \
+  "(y) the anomaly between two identical heartbeat blocks must reach the payload"
+
+out=$(check app)
+[ -z "$out" ] || fail "(y) the consumed window must not re-wake: got '$out'"
+pass "poll: an anomaly between repeated identical log lines is never dropped by the cursor"
+
+# --- (z) a recurring identical finding wakes once, a changed one always wakes --
+#
+# A project stuck in an error loop emits a fresh matching line every sweep. Reporting it
+# every sweep costs a full firstmate turn per cadence period, indefinitely - and does so in
+# precisely the situation where firstmate has already dispatched or escalated. The skill
+# promises "dispatch once, then absorb the repeats until it lands"; this is what makes that
+# promise mechanical rather than a hope.
+new_home repeat
+observe arm app --source "file:$LOG" >/dev/null
+
+printf 'ERROR db timeout after 30s\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(z) a first occurrence must ALWAYS wake: got '$out'"
+
+# The same problem, one sweep later: a different timestamp/counter, the same finding.
+printf 'ERROR db timeout after 31s\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(z) the same recurring finding must be absorbed, not re-woken: got '$out'"
+
+# A genuinely different anomaly is never suppressed, whatever is already recurring.
+printf 'ERROR disk full\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(z) a NEW anomaly must always wake, even during a recurring one: got '$out'"
+assert_contains "$out" "1 anomalies" "(z) the new anomaly must be the finding"
+
+# Suppression is bounded: an incident that is still burning re-surfaces on its own.
+new_home cooldown
+export FM_OBSERVE_REPEAT_COOLDOWN=1
+observe arm app --source "file:$LOG" >/dev/null
+printf 'ERROR still burning\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(z) the first occurrence must wake: got '$out'"
+printf 'ERROR still burning\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(z) an immediate repeat must be absorbed: got '$out'"
+sleep 2
+printf 'ERROR still burning\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(z) a still-recurring finding must re-surface once its cooldown elapses: got '$out'"
+unset FM_OBSERVE_REPEAT_COOLDOWN
+pass "poll: a recurring finding wakes once and is then absorbed until it changes or its cooldown elapses"
+
+# --- (aa) a gone process releases the session --------------------------------
+#
+# Once the observed process is confirmed gone the log is frozen, so the shim can never fire
+# again. Leaving the session armed kept the WHOLE fleet on the fast check cadence and kept
+# the guards demanding a live watcher for a session that was already over - forever, unless
+# firstmate remembered to run stop by hand. The record must survive, though: the captain
+# re-arms from it after a restart.
+new_home release
+CADENCE_ENV="$HOME_DIR/config/observe.env"
+mkdir -p "$HOME_DIR/data/observe-app"
+printf '# findings\n' > "$HOME_DIR/data/observe-app/journal.md"
+observe arm app --source "file:$LOG" >/dev/null
+assert_present "$CADENCE_ENV" "(aa) arm must write the cadence knob"
+
+sleep 0.1 &
+DEAD=$!
+wait "$DEAD" 2>/dev/null || true
+printf 'ERROR Traceback: the death\n' >> "$LOG"
+sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+
+out=$(check app)
+assert_contains "$out" "process stopped" "(aa) the stop must still be reported once, with its final window"
+
+assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+  "(aa) a session that can never fire again must not stay armed in the watcher's sweep"
+assert_absent "$CADENCE_ENV" \
+  "(aa) a dead session must give the fleet its default check cadence back, without waiting for a manual stop"
+assert_present "$HOME_DIR/state/observe-app/session" "(aa) the session record must survive for a re-arm"
+assert_present "$HOME_DIR/data/observe-app/journal.md" "(aa) the findings journal must survive"
+
+sup_status() {  # -> "<in-flight> <observing> <supervised>"
+  bash -c '. "$1"; fm_supervision_status "$2" 300; printf "%s %s %s\n" "$FM_SUP_IN_FLIGHT" "$FM_SUP_OBSERVING" "$FM_SUP_SUPERVISED"' \
+    _ "$ROOT/bin/fm-supervision-lib.sh" "$HOME_DIR/state"
+}
+[ "$(sup_status)" = "0 0 0" ] || fail "(aa) a released session must drop its supervision claim, got '$(sup_status)'"
+guard_out=$(FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" "$ROOT/bin/fm-guard.sh" 2>&1)
+assert_not_contains "$guard_out" "WATCHER DOWN" \
+  "(aa) a released session must not keep demanding a live watcher it can never use"
+
+out=$(observe status app)
+assert_contains "$out" "released" "(aa) status must say the session was released, so firstmate knows to re-arm"
+
+# Re-arming after the project restarts is one command, and it takes back everything it gave up.
+observe arm app --source "file:$LOG" >/dev/null
+assert_present "$HOME_DIR/state/observe-app.check.sh" "(aa) a re-arm must arm the poll shim again"
+assert_present "$CADENCE_ENV" "(aa) a re-arm must take the fast cadence back"
+[ "$(sup_status)" = "0 1 1" ] || fail "(aa) a re-armed session must count as supervised work again, got '$(sup_status)'"
+pass "poll: a confirmed-gone process releases the shim, the fleet cadence and the supervision claim, keeping its record"
+
+# --- (bb) the matched payload is capped --------------------------------------
+#
+# A cmd: source's window is bounded only by what the command returns, so a burst where
+# nearly every line matches wrote an arbitrarily large matched section - a token blowup on
+# exactly the wake that matters most.
+new_home cap
+observe arm app --source "file:$LOG" --max-lines 5 >/dev/null
+for i in $(seq 1 40); do printf 'ERROR boom %s\n' "$i" >> "$LOG"; done
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(bb) the burst must wake with exactly one line: got '$out'"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "truncated" "$HOME_DIR/$payload" "(bb) a truncated matched section must say so"
+assert_grep "ERROR boom 40" "$HOME_DIR/$payload" "(bb) the newest matched lines must be kept"
+grep -q "ERROR boom 1$" "$HOME_DIR/$payload" \
+  && fail "(bb) the matched section must be capped at --max-lines, not carry the whole burst"
+total=$(grep -c '' "$HOME_DIR/$payload")
+[ "$total" -le 20 ] || fail "(bb) a capped payload must stay small; got $total lines"
+pass "poll: the matched payload is capped like the window, so a burst cannot blow up the wake"
+
+# --- (cc) a project name can never escape state/ ------------------------------
+#
+# The name is interpolated straight into the session dir, the check shim and the journal
+# path - and stop does `rm -rf` on the session dir. `[ -d "$PROJECTS/$proj" ]` happily
+# accepts a traversing name, so a slip could create state, and delete directories, outside
+# state/. Validate before a single path is built.
+new_home traversal
+CANARY="$TMP_ROOT/canary"
+mkdir -p "$CANARY"
+for bad in "../../canary" "../projects/app" ".." "." "app/../../etc" "app;rm"; do
+  observe arm "$bad" --source "file:$LOG" >/dev/null 2>&1 \
+    && fail "(cc) arm must refuse the traversing/unsafe project name: $bad"
+  observe stop "$bad" >/dev/null 2>&1 \
+    && fail "(cc) stop must refuse the traversing/unsafe project name: $bad"
+  observe status "$bad" >/dev/null 2>&1 \
+    && fail "(cc) status must refuse the traversing/unsafe project name: $bad"
+  observe poll "$bad" >/dev/null 2>&1 \
+    && fail "(cc) poll must refuse the traversing/unsafe project name: $bad"
+done
+assert_present "$CANARY" "(cc) a refused name must never have reached rm -rf"
+[ -z "$(find "$TMP_ROOT/traversal/state" -mindepth 1 -maxdepth 1 2>/dev/null)" ] \
+  || fail "(cc) a refused name must not have created any session state"
+pass "arm/poll/status/stop: a project name that would escape state/ is refused before any path is built"

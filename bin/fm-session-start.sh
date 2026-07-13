@@ -208,11 +208,17 @@ X_MODE_PRESENT=0
 # An armed observation session has no state/<id>.meta, so without this count it
 # would be invisible to recovery: the watcher would never be re-armed, the log
 # sample would silently stop firing, and config/observe.env would keep speeding
-# every check in the fleet up for observation that is no longer happening.
+# the check sweep up for observation that is no longer happening.
+# A session whose observed process died has already RELEASED itself (bin/fm-observe.sh):
+# it has no shim left to run, so it is not supervised work. It is still reported, because
+# it is the record the captain re-arms from - just never as a reason to hold a watcher.
 OBSERVE_SESSIONS=0
+OBSERVE_LIVE=0
 for observe_session in "$STATE"/observe-*/session; do
   [ -f "$observe_session" ] || continue
   OBSERVE_SESSIONS=$((OBSERVE_SESSIONS + 1))
+  [ -e "${observe_session%/session}/released" ] && continue
+  OBSERVE_LIVE=$((OBSERVE_LIVE + 1))
 done
 
 if [ "$PRIMARY_HARNESS" = pi ]; then
@@ -292,7 +298,12 @@ done
 subsection "Observed projects (state/observe-*/session)"
 if [ "$OBSERVE_SESSIONS" -gt 0 ]; then
   "$SCRIPT_DIR/fm-observe.sh" status 2>/dev/null || printf '(session state present but unreadable)\n'
-  printf 'These sessions are supervised work: their log sample runs only from the watcher check sweep, so keep the watcher armed even with an empty fleet, and load /observe on an "observe <project>:" wake.\n'
+  if [ "$OBSERVE_LIVE" -gt 0 ]; then
+    printf 'An armed session is supervised work: its log sample runs only from the watcher check sweep, so keep the watcher armed even with an empty fleet, and load /observe on an "observe <project>:" wake.\n'
+  fi
+  if [ "$OBSERVE_SESSIONS" -gt "$OBSERVE_LIVE" ]; then
+    printf 'A released session is the record of a project that stopped while it was observed: it holds nothing and needs no watcher; re-arm it with /observe once the project is running again, or drop it with "bin/fm-observe.sh stop <project>".\n'
+  fi
 else
   printf '(none)\n'
 fi

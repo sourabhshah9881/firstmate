@@ -28,7 +28,8 @@ fm_sup_stat_mtime() {
 # fm_supervision_status <state-dir> [grace-seconds]
 # Populates, for the state dir at $1:
 #   FM_SUP_IN_FLIGHT      count of state/*.meta (in-flight tasks)
-#   FM_SUP_OBSERVING      count of armed observation sessions (state/observe-*/session)
+#   FM_SUP_OBSERVING      count of LIVE armed observation sessions (state/observe-*/session
+#                         without a `released` marker)
 #   FM_SUP_SUPERVISED     FM_SUP_IN_FLIGHT + FM_SUP_OBSERVING: everything that needs
 #                         a live watcher
 #   FM_SUP_WATCHER_FRESH  true/false - a watcher beacon within the grace window
@@ -52,6 +53,11 @@ fm_supervision_status() {
 
   for session in "$state"/observe-*/session; do
     [ -f "$session" ] || continue
+    # A session whose observed process is confirmed gone releases itself (its poll shim and
+    # its share of the watcher cadence are given back by bin/fm-observe.sh) and keeps only
+    # its record for a re-arm. It has no shim left to run, so it is no longer work a watcher
+    # must cover, and counting it would keep the guards demanding a watcher forever.
+    [ -e "${session%/session}/released" ] && continue
     FM_SUP_OBSERVING=$((FM_SUP_OBSERVING + 1))
   done
 

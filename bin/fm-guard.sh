@@ -95,7 +95,14 @@ if [ "$watcher_fresh" = false ]; then
   {
     printf '●%s\n' "$rule"
     printf '●  WATCHER DOWN - SUPERVISION IS OFF\n'
-    printf '●  %s task(s) in flight, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$in_flight" "$beacon_desc" "$GRACE"
+    # Lead with what is actually riding on the absent watcher. With only an observation
+    # session armed, in_flight is 0, and "0 task(s) in flight" read as a self-contradicting
+    # alarm.
+    if [ "$in_flight" -gt 0 ]; then
+      printf '●  %s task(s) in flight, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$in_flight" "$beacon_desc" "$GRACE"
+    else
+      printf '●  %s piece(s) of supervised work, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$supervised" "$beacon_desc" "$GRACE"
+    fi
     if [ "$observing" -gt 0 ]; then
       printf '●  %s observed project(s) armed: their log sample only runs from the watcher, so observation is dead until it is back.\n' "$observing"
     fi

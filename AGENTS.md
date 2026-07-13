@@ -500,7 +500,7 @@ During the `ci` monitor phase, `bin/fm-crew-state.sh` also reads the ci step log
 For PR-based ship tasks, the ready signal depends on mode: `no-mistakes` reports `done: PR <url> checks green` after CI is green, while `direct-PR` reports `done: PR <url>` after opening the PR.
 Run `bin/fm-pr-check.sh <id> <PR url>` - it records `pr=` and GitHub's `pr_head=` when available in the task's meta and arms the watcher's merge poll.
 Tell the captain: the PR's full URL (always the complete `https://...` link, never a bare `#number` - the captain's terminal makes a full URL clickable), a one-paragraph summary, and, for `no-mistakes`, the risk level it emitted.
-(The check contract, for any custom `state/<id>.check.sh` you write yourself: print one line only when firstmate should wake, print nothing otherwise, and finish before `FM_CHECK_TIMEOUT`.)
+(The check contract, for any custom `state/<id>.check.sh` you write yourself: print one line only when firstmate should wake, print nothing otherwise, finish before `FM_CHECK_TIMEOUT`, and optionally declare your own minimum interval with a `# fm-check-interval: <seconds>` comment line; `bin/fm-watch.sh`'s header owns the contract in full.)
 
 If the captain says "merge it", run `bin/fm-pr-merge.sh <id> <full GitHub PR URL>` yourself; that instruction is the explicit approval.
 If `yolo=on`, merge a green/approved PR yourself the same way and post the required FYI.
@@ -649,7 +649,8 @@ Inline facts that must survive without a loaded skill:
 
 - Observing never writes to the observed project and never starts, stops, or restarts its process: a fix from an observation finding ships through a crewmate on the normal ship path, and anything destructive, irreversible, or captain-owned escalates instead.
 - Observation rides the per-task check contract and never runs a foreground follow such as `tail -f`, so it can never block supervision; an armed session counts as supervised work in the guards and the session-start digest, so keep the watcher armed for it even with no fleet work.
-- An armed session speeds the watcher's fleet-wide check cadence up through `config/observe.env` for as long as it is armed, so stop a session the captain is done watching rather than leaving every check in the fleet sped up.
+- An armed session speeds the watcher's check sweep up through `config/observe.env`, but only observation itself polls at that cadence: every other check keeps its own declared or default interval, so a merge poll is never amplified by it.
+- A session whose observed process is confirmed gone releases itself - the poll shim and the fast cadence go back - and keeps only its record, so stop is for a session the captain is done watching, not for one whose project has already died.
 
 ### Stuck-crewmate recovery
 

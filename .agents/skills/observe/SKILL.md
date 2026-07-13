@@ -82,8 +82,9 @@ That is why `arm` and `stop` manage it rather than leaving it to the fleet defau
 `arm` records `--cadence` into `config/observe.env`, the same cadence-knob shape X mode uses for `config/x-mode.env`, and the watcher sweeps at the fastest cadence any knob asks for.
 It never reads, writes, or removes X mode's file, so an X-mode home keeps its own cadence whatever observation does.
 
-`FM_CHECK_INTERVAL` is fleet-global, so a fast observation cadence speeds up **every** check in the fleet, merge polls included, and costs fleet-wide CPU for as long as the session is armed.
-That is an acceptable, bounded price while the captain is actively watching a live system - and it is bounded precisely because `stop` releases it: disarming the last session removes the knob and the fleet returns to its default cadence.
+The fast cadence is scoped to observation, not paid for by the fleet: the generated shim declares its own minimum interval, and every other check keeps its own, so a 30s session does **not** make each task's merge poll hit GitHub ten times as often.
+What the fleet does pay is the sweep itself, which runs more often for as long as the session is armed.
+`stop` gives that back, and a session whose project has died gives it back on its own.
 Do not leave a session armed after the captain has stopped watching.
 
 ## 4. On an `observe <project>: ...` check wake - read, judge, act
@@ -127,6 +128,8 @@ This rule is the point of the skill - do not improvise around it.
 **Do not spawn a second crewmate for a problem an in-flight crewmate already owns.**
 Check the backlog first: if a live task already covers that area, steer it with `bin/fm-send.sh` instead.
 Re-observing the same recurring error is one finding, not one per occurrence - dispatch once, then absorb the repeats until it lands.
+The poll enforces that rather than trusting you to remember it: an unchanged recurring finding wakes you once and is then absorbed until it changes or its cooldown elapses, so a project stuck in an error loop cannot cost a firstmate turn every cadence period.
+A new or changed finding always wakes you, so the suppression can never hide a second, different problem behind the first.
 
 The crewmate does every write, in its own worktree, gated by no-mistakes.
 Firstmate's hands stay off the project.
@@ -154,12 +157,14 @@ A finding that is absorbed twice is a pattern bug; fix the pattern.
 
 ## 5. Stopping
 
-`bin/fm-observe.sh stop <project>` when the captain says stop, when the project's process is gone for good, or when the observed problem is fixed and merged.
+`bin/fm-observe.sh stop <project>` when the captain says stop, or when the observed problem is fixed and merged.
 Tell the captain observation has ended.
 The findings journal under `data/observe-<project>/` survives; the runtime session state does not, and the faster watcher cadence is released back to the fleet default.
 
 If the project stops on its own, you get one `process stopped` wake and then silence - the log is frozen, so re-arm after it restarts rather than waiting for wakes that can never come.
 That one wake carries the project's **final log window** in its payload, which is usually the traceback or fatal error that explains the death; read it before you conclude anything about why the project stopped.
+That same wake releases the session: the poll shim, the faster watcher cadence, and the supervision claim are all given back automatically, because a frozen log can never fire again.
+Its record survives (`status` shows it as `released`), so re-arming after the captain restarts the project is one `arm` command - and you do not need `stop` for a project that has already died.
 
 ## Token discipline
 

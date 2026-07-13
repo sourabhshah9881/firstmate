@@ -129,7 +129,13 @@ rule='━━━━━━━━━━━━━━━━━━━━━━━━�
 {
   printf '●%s\n' "$rule"
   printf '●  TURN WOULD END BLIND - SUPERVISION IS OFF\n'
-  printf '●  %s task(s) in flight, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_IN_FLIGHT" "$FM_SUP_BEACON_DESC"
+  # With only an observation session armed, FM_SUP_IN_FLIGHT is 0, and leading with
+  # "0 task(s) in flight" contradicts the alarm it is opening.
+  if [ "$FM_SUP_IN_FLIGHT" -gt 0 ]; then
+    printf '●  %s task(s) in flight, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_IN_FLIGHT" "$FM_SUP_BEACON_DESC"
+  else
+    printf '●  %s piece(s) of supervised work, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_SUPERVISED" "$FM_SUP_BEACON_DESC"
+  fi
   if [ "$FM_SUP_OBSERVING" -gt 0 ]; then
     printf '●  %s observed project(s) armed: their log sample only runs from the watcher, so observation is dead until it is back.\n' "$FM_SUP_OBSERVING"
   fi
