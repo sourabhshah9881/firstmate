@@ -22,9 +22,22 @@
 #            (j) already-consumed lines -> silent (cursor advanced)
 #            (k) a cmd: rolling window  -> only genuinely new lines surface
 #            (l) an unreachable source  -> reported once, then silent
-#            (m) every recorded pid dead-> reported once, then silent
+#            (m) every recorded pid dead-> reported once, with the FINAL window
 #            (n) silence past --silence -> reported once
 #   stop     (o) removes the shim and session state, keeps the findings journal
+#
+# Regressions (each was a real bug; the assertion is the fix's only guard):
+#   arm      (p) a value-taking flag with no value DIES; `shift 2` past the end shifts
+#                nothing and rc=1, which spun the option loop forever - a hang in the
+#                one component whose invariant is that it never blocks supervision
+#            (q) no discoverable pid warns, rather than silently disabling stop detection
+#   poll     (r) an empty cmd: window keeps the cursor (a transient empty response must
+#                not replay - and re-fire - every anomaly already consumed)
+#            (s) a cmd: source that was unreachable AT ARM still starts at the end of the
+#                log once it comes back, instead of flooding the first poll with history
+#            (t) --ignore'd traffic proves liveness, so it cannot trip a false silence wake
+#   cadence  (u) arm writes the watcher cadence knob, stop RESTORES the fleet default
+#                (an observation session must not leave every check permanently sped up)
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -209,15 +222,25 @@ observe arm app --source "file:$LOG" >/dev/null
 sleep 0.1 &
 DEAD=$!
 wait "$DEAD" 2>/dev/null || true
+
+# What the project wrote as it died is the most valuable evidence there is - the wake
+# that reports the death must carry it, not just the fact of the death.
+printf 'INFO placing order\nERROR Traceback: division by zero in strategy.py:42\n' >> "$LOG"
 # Record a pid that is certainly dead: the app stopped.
 sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
 
 out=$(check app)
 [ "$(nlines "$out")" = "1" ] || fail "(m) a stopped project must wake once: got '$out'"
 assert_contains "$out" "process stopped" "(m) the wake must say the project's process stopped"
+assert_contains "$out" "final log window" "(m) the stop wake must carry the final log window"
+
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_present "$HOME_DIR/$payload" "(m) the stop wake must point at a payload that exists"
+assert_grep "division by zero" "$HOME_DIR/$payload" "(m) the dying project's traceback must reach the stop payload"
+
 out=$(check app)
 [ -z "$out" ] || fail "(m) a stopped project must not re-wake every cycle: got '$out'"
-pass "poll: a stopped project is reported once, then stays quiet"
+pass "poll: a stopped project is reported once, with the final log window that explains it"
 
 # --- (n) silence where output was expected ----------------------------------
 
@@ -244,3 +267,155 @@ assert_absent "$HOME_DIR/state/observe-app.check.sh" "(o) stop must remove the c
 assert_absent "$HOME_DIR/state/observe-app" "(o) stop must remove the session state"
 assert_present "$HOME_DIR/data/observe-app/journal.md" "(o) stop must keep the findings journal"
 pass "stop: disarms the watcher poll and keeps the findings journal"
+
+# --- (p) a flag with no value must die, not hang ----------------------------
+#
+# `shift 2` with one argument left shifts NOTHING and returns 1, so an unguarded option
+# loop re-reads the same flag forever. A hang here is not a cosmetic bug: it burns CPU
+# inside the watcher's own check path, in the one component that must never block
+# supervision. The timeout is the assertion - a regression makes this test hang, so it
+# must fail loudly instead.
+new_home flags
+if command -v timeout >/dev/null 2>&1; then
+  for flag in --source --anomaly --event --ignore --silence --cadence --max-lines; do
+    rc=0
+    FM_HOME="$HOME_DIR" timeout 5 "$OBSERVE" arm app --source "file:$LOG" "$flag" >/dev/null 2>&1 || rc=$?
+    [ "$rc" = "124" ] && fail "(p) arm hung on a trailing $flag with no value (the shift-2 spin)"
+    [ "$rc" = "0" ] && fail "(p) arm must refuse a trailing $flag with no value"
+  done
+  pass "arm: a value-taking flag with no value dies with an error instead of spinning forever"
+else
+  pass "arm: trailing-flag guard skipped (no timeout on this host)"
+fi
+
+# A bad cadence is refused rather than written into the fleet-wide watcher knob.
+observe arm app --source "file:$LOG" --cadence abc >/dev/null 2>&1 \
+  && fail "(p) arm must refuse a non-numeric --cadence"
+observe arm app --source "file:$LOG" --cadence 0 >/dev/null 2>&1 \
+  && fail "(p) arm must refuse a zero --cadence"
+
+# --- (q) no discoverable pid must warn --------------------------------------
+#
+# any_pid_alive treats "no recorded pids" as "liveness is not our signal", which silently
+# disables process-stop detection. That is reachable in normal use (a wrapper script, a
+# container, a host with neither /proc nor lsof), so arm must say so rather than let the
+# captain believe a finding kind is armed when it is not.
+new_home nopids
+err=$(FM_HOME="$HOME_DIR" "$OBSERVE" arm idle --source "file:$LOG" 2>&1 >/dev/null)
+assert_contains "$err" "process stop cannot be detected" \
+  "(q) arming a project with no live process must warn that a stop cannot be detected"
+grep -qx 'pids=' "$HOME_DIR/state/observe-idle/session" \
+  || fail "(q) the session must record that it found no pids"
+pass "arm: warns when no pid was found, rather than silently disabling stop detection"
+
+# --- (r) an empty cmd: window must not wipe the cursor ------------------------
+#
+# An HTTP log endpoint returning an empty array, or a rotated buffer, is a transient empty
+# window - it is NOT evidence that the log was consumed. Wiping the cursor on it makes the
+# next window read as entirely new and re-fires every anomaly already reported and acted
+# on, which can dispatch a duplicate crewmate.
+new_home emptywindow
+WINDOW="$HOME_DIR/window.txt"
+TOGGLE="$HOME_DIR/empty"
+printf 'INFO a\nINFO b\nERROR boom\n' > "$WINDOW"
+observe arm app --source "cmd:if [ -e $TOGGLE ]; then :; else cat $WINDOW; fi" >/dev/null
+
+out=$(check app)
+[ -z "$out" ] || fail "(r) arming must start at the end of the cmd: window: got '$out'"
+
+: > "$TOGGLE"
+out=$(check app)
+[ -z "$out" ] || fail "(r) an empty window must be silent, not a finding: got '$out'"
+
+rm -f "$TOGGLE"
+out=$(check app)
+[ -z "$out" ] || fail "(r) a transient empty window must not replay already-consumed lines: got '$out'"
+pass "poll: a transient empty cmd: window keeps the cursor and never replays consumed lines"
+
+# --- (s) a cmd: source unreachable at arm must still start at the end --------
+#
+# prime_cursor cannot read the end of a log it cannot reach. Leaving the cursor empty
+# would mean "nothing seen yet", so the first successful poll would flood firstmate with
+# the project's whole history - silently defeating the documented arm-at-the-end guarantee.
+new_home unprimed
+WINDOW="$HOME_DIR/window.txt"
+GATE="$HOME_DIR/up"
+printf 'INFO history 1\nERROR old failure nobody asked about\nINFO history 3\n' > "$WINDOW"
+observe arm app --source "cmd:if [ -e $GATE ]; then cat $WINDOW; else exit 7; fi" >/dev/null
+
+out=$(check app)
+assert_contains "$out" "unreachable" "(s) a source that is down must be reported while it is down"
+
+: > "$GATE"
+out=$(check app)
+[ -z "$out" ] || fail "(s) the first readable window after arming must be the baseline, not a history flood: got '$out'"
+
+printf 'ERROR fresh failure\n' >> "$WINDOW"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(s) a genuinely new line after baselining must wake once: got '$out'"
+assert_contains "$out" "1 anomalies in 1 new log lines" "(s) only the line written after baselining is new"
+pass "poll: a source unreachable at arm baselines on its first real window instead of replaying history"
+
+# --- (t) --ignore'd traffic must not trip a false silence wake ---------------
+#
+# A project emitting only heartbeats is ALIVE and producing output. Judging silence from
+# the post-ignore set would wake firstmate with "no log output", which is simply false -
+# and `--ignore heartbeat --silence <n>` is exactly the pairing the skill recommends.
+new_home ignoresilence
+observe arm app --source "file:$LOG" --ignore 'heartbeat' --silence 2 >/dev/null
+
+sleep 1
+printf 'DEBUG heartbeat ok\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(t) an ignored line must stay silent: got '$out'"
+
+sleep 1.5
+printf 'DEBUG heartbeat ok\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(t) a project emitting only ignored traffic is alive and must not read as silent: got '$out'"
+
+# ...but a project that goes genuinely quiet past the threshold still surfaces.
+sleep 2.5
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(t) real silence must still wake once: got '$out'"
+assert_contains "$out" "no log output" "(t) genuine silence must still be reported"
+pass "poll: ignored traffic proves liveness, and only genuine silence wakes firstmate"
+
+# --- (u) the watcher cadence is armed with the session and released on stop ---
+#
+# The watcher only CALLS a check every FM_CHECK_INTERVAL, so the watcher's cadence IS the
+# observation cadence. It is fleet-global, so an armed session speeds up every check in
+# the fleet - which is acceptable only because stop gives it back.
+new_home cadence
+CADENCE_ENV="$HOME_DIR/config/observe.env"
+assert_absent "$CADENCE_ENV" "(u) an unarmed home must carry no cadence knob"
+
+observe arm app --source "file:$LOG" >/dev/null
+assert_present "$CADENCE_ENV" "(u) arm must write the watcher cadence knob"
+assert_grep "FM_CHECK_INTERVAL=30" "$CADENCE_ENV" "(u) the default armed cadence must be 30s, not the fleet's 300s"
+
+observe arm idle --source "file:$LOG" --cadence 15 >/dev/null
+assert_grep "FM_CHECK_INTERVAL=15" "$CADENCE_ENV" "(u) the fastest armed session must set the cadence"
+
+observe stop idle >/dev/null
+assert_grep "FM_CHECK_INTERVAL=30" "$CADENCE_ENV" \
+  "(u) stopping one session must fall back to the cadence the remaining session still needs"
+
+out=$(observe stop app)
+assert_absent "$CADENCE_ENV" "(u) stopping the last session must RESTORE the fleet's default cadence"
+assert_contains "$out" "default watcher cadence is restored" "(u) stop must say the cadence was released"
+pass "cadence: armed with the session, fastest session wins, and released back to the fleet on stop"
+
+# The watcher must actually honor the knob, or none of the above buys any responsiveness.
+# The watcher's source guard lets its functions be loaded without starting the loop.
+watch_interval() {  # -> the cadence fm-watch.sh would sweep at in this home
+  FM_HOME="$HOME_DIR" bash -c '. "$1"; check_interval' _ "$ROOT/bin/fm-watch.sh" 2>/dev/null | tail -n 1
+}
+
+new_home cadencewatch
+[ "$(watch_interval)" = "300" ] || fail "(u) an unobserved home must keep the fleet's default 300s cadence"
+observe arm app --source "file:$LOG" --cadence 20 >/dev/null
+[ "$(watch_interval)" = "20" ] || fail "(u) fm-watch.sh must sweep at the armed cadence, got '$(watch_interval)'"
+observe stop app >/dev/null
+[ "$(watch_interval)" = "300" ] || fail "(u) fm-watch.sh must return to the default cadence once disarmed, got '$(watch_interval)'"
+pass "cadence: the watcher sweeps at the armed cadence and returns to the fleet default on stop"

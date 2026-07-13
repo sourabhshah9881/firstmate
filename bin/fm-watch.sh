@@ -99,6 +99,24 @@ HEARTBEAT=${FM_HEARTBEAT:-600}        # base seconds between heartbeat scans
 HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}  # heartbeat backoff cap
 CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # seconds between *.check.sh sweeps
 CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
+# Observing a live project needs a check sweep far faster than the fleet default, and a
+# check can never run more often than this watcher SWEEPS - so the sweep cadence is the
+# observation cadence. bin/fm-observe.sh records an armed session's cadence in
+# config/observe.env (the same knob shape X mode uses for config/x-mode.env) and removes
+# it on stop. Read per cycle rather than at start, so arming speeds the sweep up and
+# stopping restores the base cadence without restarting the watcher. The FASTEST cadence
+# wins, so an X-mode home never slows down, and a home with no armed session is untouched.
+OBSERVE_CADENCE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/observe.env"
+check_interval() {
+  local secs
+  secs=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*FM_CHECK_INTERVAL=\([0-9][0-9]*\)[[:space:]]*$/\1/p' \
+    "$OBSERVE_CADENCE" 2>/dev/null | tail -n 1)
+  if [ -n "$secs" ] && [ "$secs" -gt 0 ] && [ "$secs" -lt "$CHECK_INTERVAL" ]; then
+    printf '%s\n' "$secs"
+    return 0
+  fi
+  printf '%s\n' "$CHECK_INTERVAL"
+}
 SIGNAL_GRACE=${FM_SIGNAL_GRACE:-30}   # seconds to linger after a signal so trailing
                                       # signals (a status write, then the same turn's
                                       # turn-end hook) coalesce into one wake
@@ -633,7 +651,7 @@ while :; do
   # keeps producing signals - the slow poll (e.g. merge detection) would then
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
-  if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
+  if [ "$(age_of "$STATE/.last-check")" -ge "$(check_interval)" ]; then
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
       out=$(run_check "$c")

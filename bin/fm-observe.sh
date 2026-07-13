@@ -20,6 +20,17 @@
 # project behaves. An armed session is a reason to keep the watcher armed even with an
 # empty fleet, exactly like X mode.
 #
+# CADENCE: the watcher only CALLS a *.check.sh every FM_CHECK_INTERVAL seconds (default
+# 300), so a per-check cadence faster than the watcher's own sweep is impossible - the
+# watcher's cadence IS the observation cadence. `arm` therefore records --cadence (default
+# 30s) into config/observe.env, the same cadence-knob shape X mode uses for config/x-mode.env,
+# and bin/fm-watch.sh reads it each cycle and sweeps at the FASTEST cadence any armed
+# knob asks for. That never slows an X-mode home down and never touches its file. The
+# knob is scoped to the session: `stop` removes it once the last session is disarmed, so
+# the fleet's default cadence (merge polls included) returns rather than staying sped up.
+# FM_CHECK_INTERVAL is fleet-global, so a fast cadence costs fleet-wide CPU while armed;
+# that is the bounded price of watching a live project, and it is released on stop.
+#
 # A `cmd:` source is bounded by FM_OBSERVE_SOURCE_TIMEOUT (default 10s) so even a
 # misconfigured source can never strangle the watcher; `arm` additionally refuses
 # follow-style sources (tail -f, journalctl --follow, docker/kubectl logs -f), which
@@ -52,6 +63,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
+CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="$FM_HOME/data"
 PROJECTS="$FM_HOME/projects"
 
@@ -59,6 +71,10 @@ SOURCE_TIMEOUT=${FM_OBSERVE_SOURCE_TIMEOUT:-10}
 MAX_BYTES=${FM_OBSERVE_MAX_BYTES:-262144}
 PENDING_KEEP=${FM_OBSERVE_PENDING_KEEP:-20}
 CURSOR_BLOCK=3  # lines of tail kept as the cmd-source cursor fingerprint
+# Seconds between watcher check sweeps while a session is armed. The watcher's own poll
+# cycle (FM_POLL, default 15s) is the real floor on responsiveness, so a cadence below it
+# buys nothing.
+DEFAULT_CADENCE=30
 
 DEFAULT_ANOMALY='error|exception|traceback|fatal|panic|critical|unhandled|refused|timed out'
 
@@ -86,6 +102,9 @@ Usage:
                          project's declared constraints (default: none)
       --ignore <ere>     lines to drop before triage (default: none)
       --silence <secs>   wake if the log goes quiet this long (default: 0 = off)
+      --cadence <secs>   how often the watcher samples the log while this session
+                         is armed (default: 30; the fleet default is 300). Written
+                         to config/observe.env and released by stop.
       --max-lines <n>    cap on the stashed window (default: 200)
       --from-start       replay existing log content instead of starting at the
                          current end of the log (default: start at the end)
@@ -98,8 +117,9 @@ Usage:
       Show armed sessions, their source, and pending finding payloads.
 
   fm-observe.sh stop <project>
-      Disarm: remove the check shim and the session's runtime state. The findings
-      journal under data/observe-<project>/ is kept.
+      Disarm: remove the check shim and the session's runtime state, and release
+      this session's watcher cadence. The findings journal under
+      data/observe-<project>/ is kept.
 EOF
 }
 
@@ -272,19 +292,31 @@ reject_follow_source() {  # <command>
 
 cmd_arm() {
   local proj='' source='' anomaly=$DEFAULT_ANOMALY event='' ignore='' silence=0 maxlines=200 from_start=''
+  local cadence=$DEFAULT_CADENCE
   local sdir sfile shim pids
 
   proj=${1:-}
   [ -n "$proj" ] || die "arm needs a project name (see --help)"
   shift
+  # Every value-taking flag asserts its value is THERE before shifting past it: a bare
+  # `shift 2` on a trailing flag shifts nothing and returns 1, which spins this loop
+  # forever on the same argument - a hang in the one component that must never block
+  # the supervision loop.
   while [ $# -gt 0 ]; do
     case "$1" in
-      --source) source=${2:-}; shift 2 ;;
-      --anomaly) anomaly=${2:-}; shift 2 ;;
-      --event) event=${2:-}; shift 2 ;;
-      --ignore) ignore=${2:-}; shift 2 ;;
-      --silence) silence=${2:-0}; shift 2 ;;
-      --max-lines) maxlines=${2:-200}; shift 2 ;;
+      --source|--anomaly|--event|--ignore|--silence|--cadence|--max-lines)
+        [ $# -ge 2 ] || die "$1 needs a value (see --help)"
+        case "$1" in
+          --source) source=$2 ;;
+          --anomaly) anomaly=$2 ;;
+          --event) event=$2 ;;
+          --ignore) ignore=$2 ;;
+          --silence) silence=$2 ;;
+          --cadence) cadence=$2 ;;
+          --max-lines) maxlines=$2 ;;
+        esac
+        shift 2
+        ;;
       --from-start) from_start=1; shift ;;
       *) die "unknown arm option: $1" ;;
     esac
@@ -297,8 +329,10 @@ cmd_arm() {
     cmd:*) reject_follow_source "${source#cmd:}" ;;
     *) die "--source must start with file: or cmd:" ;;
   esac
-  case "$silence" in *[!0-9]*) die "--silence must be a whole number of seconds" ;; esac
+  case "$silence" in ''|*[!0-9]*) die "--silence must be a whole number of seconds" ;; esac
   case "$maxlines" in ''|*[!0-9]*) die "--max-lines must be a whole number" ;; esac
+  case "$cadence" in ''|*[!0-9]*) die "--cadence must be a whole number of seconds" ;; esac
+  [ "$cadence" -gt 0 ] || die "--cadence must be at least 1 second"
 
   "$FM_ROOT/bin/fm-guard.sh" || true
 
@@ -317,6 +351,7 @@ cmd_arm() {
     printf 'event=%s\n' "$event"
     printf 'ignore=%s\n' "$ignore"
     printf 'silence=%s\n' "$silence"
+    printf 'cadence=%s\n' "$cadence"
     printf 'maxlines=%s\n' "$maxlines"
     printf 'pids=%s\n' "$pids"
     printf 'armed=%s\n' "$(now_epoch)"
@@ -342,12 +377,59 @@ exec $(printf '%q' "$FM_ROOT/bin/fm-observe.sh") poll $(printf '%q' "$proj")
 EOF
   chmod +x "$shim"
 
-  printf 'armed: %s watched via %s; the watcher polls state/observe-%s.check.sh and wakes only on findings\n' \
-    "$proj" "$source" "$proj"
+  write_cadence_knob
+
+  printf 'armed: %s watched via %s; the watcher polls state/observe-%s.check.sh every %ss and wakes only on findings\n' \
+    "$proj" "$source" "$proj" "$cadence"
+
+  # Process-stop detection is only as good as the pids discovery found. A project started
+  # through a wrapper, running in a container, or on a host with neither /proc nor lsof
+  # yields none - and then a stopped project can never be reported. Say so, rather than
+  # letting the captain believe a finding kind is armed when it is not.
+  if [ -z "$pids" ]; then
+    printf 'warning: no live process found under projects/%s, so a process stop cannot be detected for this session; log findings, unreachable sources, and silence still fire. Start the project, then re-arm to pick up its pids.\n' \
+      "$proj" >&2
+  fi
+}
+
+# The watcher only CALLS a check every FM_CHECK_INTERVAL, so the watcher's cadence IS the
+# observation cadence. This knob is the same shape X mode uses for config/x-mode.env, and
+# bin/fm-watch.sh reads it every cycle and sweeps at the fastest cadence asked for. It is
+# derived from the armed sessions, never accumulated: the fastest armed session sets it,
+# and disarming the last session removes it, so the fleet's default cadence returns and an
+# observation session can never leave the whole fleet permanently sped up. X mode's own
+# file is never read, written, or removed here - the watcher takes the faster of the two,
+# so an X home keeps its 30s cadence whatever observation does.
+write_cadence_knob() {
+  local sfile value fastest=''
+  for sfile in "$STATE"/observe-*/session; do
+    [ -f "$sfile" ] || continue
+    value=$(session_get "$sfile" cadence)
+    case "$value" in ''|*[!0-9]*) continue ;; esac
+    [ "$value" -gt 0 ] || continue
+    if [ -z "$fastest" ] || [ "$value" -lt "$fastest" ]; then
+      fastest=$value
+    fi
+  done
+
+  if [ -z "$fastest" ]; then
+    rm -f "$CONFIG/observe.env"
+    return 0
+  fi
+  mkdir -p "$CONFIG" || die "cannot create $CONFIG"
+  cat > "$CONFIG/observe.env" <<EOF
+# Auto-generated by fm-observe.sh - watcher cadence while a project is observed.
+# Read by bin/fm-watch.sh each cycle (and safe to source): the watcher sweeps its
+# *.check.sh scripts at the FASTEST cadence any knob asks for, so this never slows an
+# X-mode home down. Removed by 'fm-observe.sh stop' once the last session is disarmed,
+# which returns the fleet to its default cadence.
+export FM_CHECK_INTERVAL=$fastest
+EOF
 }
 
 prime_cursor() {  # <project> <source> <session-dir>
   local proj=$1 source=$2 sdir=$3 path out
+  rm -f "$sdir/needs-prime"
   case "$source" in
     file:*)
       path=${source#file:}
@@ -362,7 +444,13 @@ prime_cursor() {  # <project> <source> <session-dir>
       if [ -n "$out" ]; then
         printf '%s\n' "$out" | tail -n "$CURSOR_BLOCK" > "$sdir/cursor"
       else
-        : > "$sdir/cursor"
+        # The endpoint was unreachable or its buffer was momentarily empty, so the
+        # current end of the log is unknown. An empty cursor would mean "nothing seen
+        # yet" and flood the first poll with the whole window, defeating the guarantee
+        # that arming starts at the END of the log. Defer priming instead: the first
+        # poll that reads a real window adopts it as the baseline and stays silent.
+        rm -f "$sdir/cursor"
+        : > "$sdir/needs-prime"
       fi
       ;;
   esac
@@ -411,9 +499,20 @@ read_file_source() {  # <path> <session-dir>
 # window rolled past us and the whole window counts as new.
 read_cmd_source() {  # <command> <session-dir>
   local cmd=$1 sdir=$2 out
+  rm -f "$sdir/cursor.next"
   out=$(run_source_cmd "$cmd") || return 1
-  [ -n "$out" ] || { : > "$sdir/cursor.next"; return 0; }
+  # An empty window says nothing about what was already consumed - an HTTP log endpoint
+  # can return an empty array, a rolling buffer can be rotated out. Wiping the cursor
+  # here would make the NEXT window read as entirely new and re-fire every anomaly
+  # already reported. Keep the cursor we have.
+  [ -n "$out" ] || return 0
   printf '%s\n' "$out" | tail -n "$CURSOR_BLOCK" > "$sdir/cursor.next"
+  # Arming could not read the log's end (see prime_cursor), so this first real window is
+  # history, not news: adopt it as the baseline and emit nothing.
+  if [ -e "$sdir/needs-prime" ]; then
+    rm -f "$sdir/needs-prime"
+    return 0
+  fi
   printf '%s\n' "$out" | awk -v blockfile="$sdir/cursor" '
     BEGIN { n = 0; while ((getline l < blockfile) > 0) block[++n] = l }
     { lines[NR] = $0 }
@@ -451,8 +550,8 @@ cmd_poll() {
   local proj=${1:-}
   [ -n "$proj" ] || die "poll needs a project name"
   local sdir sfile source anomaly event ignore silence maxlines pids
-  local new filtered anom_lines event_lines matched n_new n_anom n_event
-  local payload rel ts parts summary quiet_for
+  local new window filtered anom_lines event_lines matched n_new n_win n_anom n_event
+  local payload rel ts parts summary quiet_for gone=0 unreachable=0
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -468,36 +567,90 @@ cmd_poll() {
   case "$silence" in ''|*[!0-9]*) silence=0 ;; esac
   case "$maxlines" in ''|*[!0-9]*) maxlines=200 ;; esac
 
-  # The app stopped. Report once and stay quiet: its log is frozen, and only a
-  # re-arm after a restart makes the session meaningful again.
-  if ! any_pid_alive "$pids"; then
-    report_once "$sdir/reported-gone" \
-      "observe $proj: process stopped (pid ${pids// /,} no longer running); log is frozen, re-arm after a restart"
+  # Whether the app stopped is decided here but REPORTED after the read below. A dying
+  # process's last window - the traceback, the fatal error, the rejected order that
+  # killed it - is the single most valuable thing this observer can capture, and a wake
+  # that said only "process stopped" would throw exactly that evidence away. So the final
+  # window is still read, and rides along in the stop payload.
+  any_pid_alive "$pids" || gone=1
+  # Already reported: the log is frozen, and only a re-arm after a restart makes this
+  # session meaningful again. Stay quiet rather than re-reading a dead project's log.
+  if [ "$gone" -eq 1 ] && [ -e "$sdir/reported-gone" ]; then
     exit 0
   fi
 
   case "$source" in
-    file:*) new=$(read_file_source "${source#file:}" "$sdir") || new='__UNREACHABLE__' ;;
-    cmd:*)  new=$(read_cmd_source "${source#cmd:}" "$sdir") || new='__UNREACHABLE__' ;;
+    file:*) new=$(read_file_source "${source#file:}" "$sdir") || unreachable=1 ;;
+    cmd:*)  new=$(read_cmd_source "${source#cmd:}" "$sdir") || unreachable=1 ;;
     *) exit 0 ;;
   esac
 
-  if [ "$new" = '__UNREACHABLE__' ]; then
-    report_once "$sdir/reported-unreachable" \
-      "observe $proj: log source unreachable ($source); the project may have stopped or changed its endpoint"
-    exit 0
+  if [ "$unreachable" -eq 1 ]; then
+    new=''
+    # A stopped process explains an unreachable source, so the stop is the finding and
+    # the two never double-wake; only a source that failed while the project is still
+    # alive is a finding of its own.
+    if [ "$gone" -eq 0 ]; then
+      report_once "$sdir/reported-unreachable" \
+        "observe $proj: log source unreachable ($source); the project may have stopped or changed its endpoint"
+      exit 0
+    fi
+  else
+    rm -f "$sdir/reported-unreachable"
+    [ -f "$sdir/cursor.next" ] && mv "$sdir/cursor.next" "$sdir/cursor"
   fi
-  rm -f "$sdir/reported-unreachable"
-  [ -f "$sdir/cursor.next" ] && mv "$sdir/cursor.next" "$sdir/cursor"
+
+  # Any output at all proves the project is alive, so liveness is refreshed from the RAW
+  # window. Refreshing it from the FILTERED window instead would let a project that is
+  # healthily emitting only --ignore'd chatter (heartbeats, health checks) look silent
+  # and fire a "no log output" wake that is simply false - and --ignore heartbeat with
+  # --silence is the pairing the skill recommends.
+  if [ -n "$new" ]; then
+    now_epoch > "$sdir/last-activity"
+    rm -f "$sdir/reported-silence"
+  fi
 
   filtered=$new
   if [ -n "$ignore" ] && [ -n "$filtered" ]; then
     filtered=$(printf '%s\n' "$filtered" | grep -Eiv -- "$ignore" || true)
   fi
 
-  if [ -z "$filtered" ]; then
-    # Nothing new. Silence is only a finding when the captain said output was expected.
-    if [ "$silence" -gt 0 ]; then
+  # A dying project's window is evidence, so nothing is dropped from it; a live project's
+  # window is triage, so the captain's --ignore patterns apply.
+  window=$filtered
+  [ "$gone" -eq 1 ] && window=$new
+
+  anom_lines=''
+  event_lines=''
+  matched=''
+  n_new=0
+  n_anom=0
+  n_event=0
+  n_win=0
+  [ -n "$window" ] && n_win=$(printf '%s\n' "$window" | grep -c '' || true)
+  if [ -n "$filtered" ]; then
+    n_new=$(printf '%s\n' "$filtered" | grep -c '' || true)
+    [ -n "$anomaly" ] && anom_lines=$(printf '%s\n' "$filtered" | grep -Ei -- "$anomaly" || true)
+    [ -n "$event" ] && event_lines=$(printf '%s\n' "$filtered" | grep -Ei -- "$event" || true)
+    [ -n "$anom_lines" ] && n_anom=$(printf '%s\n' "$anom_lines" | grep -c '' || true)
+    [ -n "$event_lines" ] && n_event=$(printf '%s\n' "$event_lines" | grep -c '' || true)
+
+    # A line can be both an anomaly and an event ("ERROR order rejected" is both), so the
+    # payload lists the ordered union once rather than repeating it under each heading.
+    if [ -n "$anomaly" ] && [ -n "$event" ]; then
+      matched=$(printf '%s\n' "$filtered" | grep -Ei -- "($anomaly)|($event)" || true)
+    elif [ -n "$anomaly" ]; then
+      matched=$anom_lines
+    elif [ -n "$event" ]; then
+      matched=$event_lines
+    fi
+  fi
+
+  # Nothing to say: benign traffic, or nothing new at all. Absorbing this silently is the
+  # whole point of the check contract. Silence is a finding only when the captain said
+  # output was expected AND the raw window really was empty.
+  if [ "$gone" -eq 0 ] && [ "$n_anom" -eq 0 ] && [ "$n_event" -eq 0 ]; then
+    if [ -z "$new" ] && [ "$silence" -gt 0 ]; then
       quiet_for=$(( $(now_epoch) - $(cat "$sdir/last-activity" 2>/dev/null || now_epoch) ))
       if [ "$quiet_for" -ge "$silence" ]; then
         report_once "$sdir/reported-silence" \
@@ -507,54 +660,23 @@ cmd_poll() {
     exit 0
   fi
 
-  now_epoch > "$sdir/last-activity"
-  rm -f "$sdir/reported-silence"
-
-  anom_lines=''
-  event_lines=''
-  [ -n "$anomaly" ] && anom_lines=$(printf '%s\n' "$filtered" | grep -Ei -- "$anomaly" || true)
-  [ -n "$event" ] && event_lines=$(printf '%s\n' "$filtered" | grep -Ei -- "$event" || true)
-
-  n_new=$(printf '%s\n' "$filtered" | grep -c '' || true)
-  n_anom=0
-  n_event=0
-  [ -n "$anom_lines" ] && n_anom=$(printf '%s\n' "$anom_lines" | grep -c '' || true)
-  [ -n "$event_lines" ] && n_event=$(printf '%s\n' "$event_lines" | grep -c '' || true)
-
-  # A line can be both an anomaly and an event ("ERROR order rejected" is both), so the
-  # payload lists the ordered union once rather than repeating it under each heading.
-  matched=''
-  if [ -n "$anomaly" ] && [ -n "$event" ]; then
-    matched=$(printf '%s\n' "$filtered" | grep -Ei -- "($anomaly)|($event)" || true)
-  elif [ -n "$anomaly" ]; then
-    matched=$anom_lines
-  elif [ -n "$event" ]; then
-    matched=$event_lines
+  payload=''
+  if [ -n "$matched" ] || { [ "$gone" -eq 1 ] && [ -n "$window" ]; }; then
+    ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    payload="$sdir/pending/$(now_epoch)-$$.log"
+    {
+      printf '# observe %s - %s\n' "$proj" "$ts"
+      printf '# source: %s\n' "$source"
+      [ "$gone" -eq 1 ] && printf '# process: stopped (pid %s no longer running); this is its FINAL log window\n' "${pids// /,}"
+      [ "$gone" -eq 1 ] && [ "$unreachable" -eq 1 ] && printf '# note: the log source was also unreachable on this read\n'
+      printf '# new lines: %s (anomalies %s, events %s)\n' "$n_new" "$n_anom" "$n_event"
+      printf '\n## matched\n'
+      [ -n "$matched" ] && printf '%s\n' "$matched"
+      printf '\n## window (capped at %s lines)\n' "$maxlines"
+      [ -n "$window" ] && printf '%s\n' "$window" | tail -n "$maxlines"
+    } > "$payload"
+    prune_pending "$sdir"
   fi
-
-  # Benign traffic: the whole point of the check contract. Absorb silently.
-  if [ "$n_anom" -eq 0 ] && [ "$n_event" -eq 0 ]; then
-    exit 0
-  fi
-
-  ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-  payload="$sdir/pending/$(now_epoch)-$$.log"
-  {
-    printf '# observe %s - %s\n' "$proj" "$ts"
-    printf '# source: %s\n' "$source"
-    printf '# new lines: %s (anomalies %s, events %s)\n' "$n_new" "$n_anom" "$n_event"
-    printf '\n## matched\n'
-    [ -n "$matched" ] && printf '%s\n' "$matched"
-    printf '\n## window (capped at %s lines)\n' "$maxlines"
-    printf '%s\n' "$filtered" | tail -n "$maxlines"
-  } > "$payload"
-
-  # Keep the pending dir bounded; firstmate deletes what it has read, and a
-  # forgotten payload must never grow unbounded. Names are <epoch>-<pid>.log, so a
-  # plain sort is oldest-first.
-  find "$sdir/pending" -maxdepth 1 -type f -name '*.log' 2>/dev/null | sort \
-    | awk -v keep="$PENDING_KEEP" '{ a[NR] = $0 } END { for (i = 1; i <= NR - keep; i++) print a[i] }' \
-    | while IFS= read -r old; do rm -f "$old"; done
 
   parts=''
   [ "$n_anom" -gt 0 ] && parts="$n_anom anomalies"
@@ -563,14 +685,40 @@ cmd_poll() {
     parts="$parts$n_event events"
   fi
   rel=${payload#"$FM_HOME"/}
+
+  # The stop and its final window are ONE wake line, per the check contract, and reported
+  # once - never on every subsequent poll.
+  if [ "$gone" -eq 1 ]; then
+    summary="observe $proj: process stopped (pid ${pids// /,} no longer running); log is frozen, re-arm after a restart"
+    if [ -n "$payload" ]; then
+      summary="$summary; final log window (${n_win} lines"
+      [ -n "$parts" ] && summary="$summary, $parts"
+      summary="$summary) -> $rel"
+    else
+      summary="$summary; no final log output was readable"
+    fi
+    report_once "$sdir/reported-gone" "$summary"
+    exit 0
+  fi
+
   summary="observe $proj: $parts in $n_new new log lines -> $rel"
   printf '%s\n' "$summary"
+}
+
+# Keep the pending dir bounded; firstmate deletes what it has read, and a forgotten
+# payload must never grow unbounded. Names are <epoch>-<pid>.log, so a plain sort is
+# oldest-first.
+prune_pending() {  # <session-dir>
+  local sdir=$1 old
+  find "$sdir/pending" -maxdepth 1 -type f -name '*.log' 2>/dev/null | sort \
+    | awk -v keep="$PENDING_KEEP" '{ a[NR] = $0 } END { for (i = 1; i <= NR - keep; i++) print a[i] }' \
+    | while IFS= read -r old; do rm -f "$old"; done
 }
 
 # --- status / stop ----------------------------------------------------------
 
 cmd_status() {
-  local want=${1:-} sfile proj source pending armed found=0
+  local want=${1:-} sfile proj source pending armed cadence found=0
   for sfile in "$STATE"/observe-*/session; do
     [ -f "$sfile" ] || continue
     proj=$(session_get "$sfile" project)
@@ -578,8 +726,10 @@ cmd_status() {
     found=1
     source=$(session_get "$sfile" source)
     armed=$(session_get "$sfile" armed)
+    cadence=$(session_get "$sfile" cadence)
+    [ -n "$cadence" ] || cadence=$DEFAULT_CADENCE
     pending=$(find "$(dirname "$sfile")/pending" -type f 2>/dev/null | grep -c '' || true)
-    printf '%s\tsource=%s\tarmed=%s\tpending=%s\n' "$proj" "$source" "$armed" "$pending"
+    printf '%s\tsource=%s\tcadence=%ss\tarmed=%s\tpending=%s\n' "$proj" "$source" "$cadence" "$armed" "$pending"
   done
   [ "$found" -eq 1 ] || printf 'no observation sessions armed\n'
 }
@@ -592,7 +742,15 @@ cmd_stop() {
   [ -e "$sdir" ] || [ -e "$shim" ] || die "no observation session armed for $proj"
   rm -f "$shim"
   rm -rf "$sdir"
-  printf 'stopped: %s is no longer observed; findings journal kept at data/observe-%s/\n' "$proj" "$proj"
+  # Recomputed from what is still armed, so the fast cadence is bounded to the life of the
+  # session: disarming the last one restores the fleet's default check cadence (merge polls
+  # included) rather than leaving every check sped up forever.
+  write_cadence_knob
+  if [ -f "$CONFIG/observe.env" ]; then
+    printf 'stopped: %s is no longer observed; findings journal kept at data/observe-%s/ (another session still holds the faster watcher cadence)\n' "$proj" "$proj"
+  else
+    printf 'stopped: %s is no longer observed; findings journal kept at data/observe-%s/; the fleet default watcher cadence is restored\n' "$proj" "$proj"
+  fi
 }
 
 # --- dispatch ---------------------------------------------------------------

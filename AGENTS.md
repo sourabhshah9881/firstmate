@@ -81,6 +81,7 @@ config/backlog-backend  backlog backend override; LOCAL, gitignored; absent or "
 config/backend  runtime session-provider backend override for new tasks; LOCAL, gitignored; absent = falls through to runtime auto-detection (the runtime firstmate itself is executing inside), then tmux; tmux is the verified reference backend (docs/tmux-backend.md), while herdr, zellij, orca, and cmux are experimental spawn backends (docs/herdr-backend.md, docs/zellij-backend.md, docs/orca-backend.md, docs/cmux-backend.md) - herdr and cmux can also be selected by runtime auto-detection, zellij and orca never are (always explicit), and codex-app is not accepted; see docs/codex-app-backend.md; not inherited into secondmate homes
 config/cmux-socket-password  optional cmux control-socket password; LOCAL, gitignored; read fresh on every cmux CLI call and passed through without ever overriding an operator's own ambient CMUX_SOCKET_PASSWORD when absent (docs/cmux-backend.md "Setup")
 config/wedge-alarm  optional away-mode wedge-alarm active-alert directives; LOCAL, gitignored; absent means auto (macOS Notification Center when available); see docs/wedge-alarm.md
+config/observe.env   generated watcher cadence while a project is observed; LOCAL, gitignored; written by fm-observe.sh arm, released by stop, and read each cycle by fm-watch.sh, which sweeps at the fastest cadence any knob asks for (section 8)
 config/x-mode.env    generated X-mode watcher cadence; LOCAL, gitignored; source before arming watcher when present
 data/                personal fleet records; LOCAL, gitignored as a whole
   backlog.md         task queue, dependencies, history
@@ -648,6 +649,7 @@ Inline facts that must survive without a loaded skill:
 
 - Observing never writes to the observed project and never starts, stops, or restarts its process: a fix from an observation finding ships through a crewmate on the normal ship path, and anything destructive, irreversible, or captain-owned escalates instead.
 - Observation rides the per-task check contract and never runs a foreground follow such as `tail -f`, so it can never block supervision; an armed session is a reason to keep the watcher armed even with no fleet work, exactly like X mode.
+- An armed session speeds the watcher's fleet-wide check cadence up through `config/observe.env` for as long as it is armed, so stop a session the captain is done watching rather than leaving every check in the fleet sped up.
 
 ### Stuck-crewmate recovery
 

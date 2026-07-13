@@ -55,7 +55,7 @@ With it you can catch a strategy opening a third position when the code declares
 Pick the log source from what the project actually exposes, then arm it:
 
 ```sh
-bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>] [--ignore <ere>] [--silence <secs>]
+bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>] [--ignore <ere>] [--silence <secs>] [--cadence <secs>]
 ```
 
 - `--source file:<path>` when the project writes a log file.
@@ -65,12 +65,25 @@ bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>
   Without it you only ever see errors, never misbehavior.
 - `--ignore` drops the known-benign chatter (heartbeats, health checks) so it never costs a wake.
 - `--silence <secs>` when the project is supposed to be producing output; going quiet is itself a finding.
+- `--cadence <secs>` how often the log is actually sampled while this session is armed (default 30s; the fleet default is 300s).
 
 Arming starts at the current end of the log, so it does not wake you with the project's entire history.
 Tell the captain what is now being watched and what you will be watching for, in their language.
 
 An armed session is a reason to keep the watcher armed **even with an empty fleet** - exactly like X mode.
 If no watcher is live, resume the session-start supervision protocol, or observation will never fire.
+
+### What "real time" actually costs
+
+The watcher only *calls* a check every `FM_CHECK_INTERVAL` seconds, so a check can never sample faster than the watcher's own sweep: **the watcher's cadence is the observation cadence.**
+That is why `arm` and `stop` manage it rather than leaving it to the fleet default of 300s, which would mean a five-minute-old view of a live system.
+
+`arm` records `--cadence` into `config/observe.env`, the same cadence-knob shape X mode uses for `config/x-mode.env`, and the watcher sweeps at the fastest cadence any knob asks for.
+It never reads, writes, or removes X mode's file, so an X-mode home keeps its own cadence whatever observation does.
+
+`FM_CHECK_INTERVAL` is fleet-global, so a fast observation cadence speeds up **every** check in the fleet, merge polls included, and costs fleet-wide CPU for as long as the session is armed.
+That is an acceptable, bounded price while the captain is actively watching a live system - and it is bounded precisely because `stop` releases it: disarming the last session removes the knob and the fleet returns to its default cadence.
+Do not leave a session armed after the captain has stopped watching.
 
 ## 4. On an `observe <project>: ...` check wake - read, judge, act
 
@@ -142,9 +155,10 @@ A finding that is absorbed twice is a pattern bug; fix the pattern.
 
 `bin/fm-observe.sh stop <project>` when the captain says stop, when the project's process is gone for good, or when the observed problem is fixed and merged.
 Tell the captain observation has ended.
-The findings journal under `data/observe-<project>/` survives; the runtime session state does not.
+The findings journal under `data/observe-<project>/` survives; the runtime session state does not, and the faster watcher cadence is released back to the fleet default.
 
 If the project stops on its own, you get one `process stopped` wake and then silence - the log is frozen, so re-arm after it restarts rather than waiting for wakes that can never come.
+That one wake carries the project's **final log window** in its payload, which is usually the traceback or fatal error that explains the death; read it before you conclude anything about why the project stopped.
 
 ## Token discipline
 
