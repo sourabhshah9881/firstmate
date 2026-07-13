@@ -130,6 +130,7 @@ Check the backlog first: if a live task already covers that area, steer it with 
 Re-observing the same recurring error is one finding, not one per occurrence - dispatch once, then absorb the repeats until it lands.
 The poll enforces that rather than trusting you to remember it: an unchanged recurring finding wakes you once and is then absorbed until it changes or its cooldown elapses, so a project stuck in an error loop cannot cost a firstmate turn every cadence period.
 A new or changed finding always wakes you, so the suppression can never hide a second, different problem behind the first.
+For an `--event` line the number IS the finding, so it counts as changed whenever it differs at all: `opened position 3 of 2 max` still wakes you after a benign `opened position 1 of 2 max`, while a repeated crash whose only difference is its timestamp or counter is still absorbed.
 
 The crewmate does every write, in its own worktree, gated by no-mistakes.
 Firstmate's hands stay off the project.

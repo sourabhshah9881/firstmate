@@ -12,8 +12,15 @@
 # hand-building it in two files let them disagree the moment a name mapped differently (a
 # project name containing a dot maps every dot, so bin/fm-observe.sh removed a path the
 # watcher never wrote).
+#
+# The mapping must also be INJECTIVE, or two live checks share one stamp and each starves the
+# other for a whole interval whenever the sweep runs the first. A bare "every dot becomes an
+# underscore" is not: a project name may carry both (bin/fm-observe.sh's valid_project_name),
+# so observing "my.app" and "my_app" collided on one stamp. Escaping the underscore first
+# (`_` -> `__`, then `.` -> `_d`) makes every `_` in the output the start of an escape, so the
+# name decodes unambiguously and no two check names can ever map to the same stamp.
 
 # fm_check_stamp <state-dir> <check-script path or bare name>
 fm_check_stamp() {
-  printf '%s/.last-check-%s\n' "$1" "$(basename "$2" | tr '.' '_')"
+  printf '%s/.last-check-%s\n' "$1" "$(basename "$2" | sed 's/_/__/g; s/\./_d/g')"
 }

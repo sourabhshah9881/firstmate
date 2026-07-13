@@ -68,14 +68,16 @@
 # the very wake that matters most.
 #
 # A project stuck in an error loop emits a fresh matching line every sweep, and each wake
-# costs a full firstmate turn. So every matched line firstmate is woken with is recorded,
-# normalized (digits collapsed, so timestamps and counters do not defeat the comparison), in
-# a per-session ledger: a finding wakes only when it carries a line NOT already reported
-# within FM_OBSERVE_REPEAT_COOLDOWN seconds. A new or changed anomaly always wakes, a first
-# occurrence is never suppressed, and an incident whose matched lines vary from sweep to
-# sweep - or shrink back to an already-reported subset - is still absorbed, which a hash of
-# the whole matched set could not do. That is what makes the skill's "dispatch once, then
-# absorb the repeats until it lands" mechanical rather than a hope.
+# costs a full firstmate turn. So every matched line that actually rides in the payload
+# firstmate is woken with is recorded in a per-session ledger, and a finding wakes only when
+# it carries a line NOT already reported within FM_OBSERVE_REPEAT_COOLDOWN seconds. A new or
+# changed finding always wakes, a first occurrence is never suppressed, and an incident whose
+# matched lines vary from sweep to sweep - or shrink back to an already-reported subset - is
+# still absorbed, which a hash of the whole matched set could not do. That is what makes the
+# skill's "dispatch once, then absorb the repeats until it lands" mechanical rather than a hope.
+# An ANOMALY line is recorded with its digits collapsed, so a timestamp or a counter cannot
+# make the same crash look new every sweep; an EVENT line is recorded VERBATIM, because there
+# the number IS the signal (matched_keys owns the distinction).
 #
 # This script only ever READS a project. It never writes to one, and never starts,
 # stops, or restarts a project's process (AGENTS.md prime directive #1).
@@ -683,16 +685,36 @@ any_pid_alive() {  # <pids>
   return 1
 }
 
-# The identity of a finding is its matched lines, each normalized: digits collapsed, so a
-# timestamp, a counter, or an order id cannot make the same recurring problem look new on
-# every sweep, and tabs flattened, so a line can never be confused with the ledger's own
-# field separator.
-normalize_matched() {  # <matched lines> -> the SET of normalized lines
-  printf '%s\n' "$1" | sed 's/[0-9][0-9]*/N/g' | tr '\t' ' ' | sort -u
+# The identity of a matched line in the suppression ledger, keyed by KIND because the two
+# kinds of match mean opposite things about their digits.
+#
+# An ANOMALY line is normalized - every digit run collapsed - so a timestamp, a counter, or
+# an order id cannot make the same recurring crash look new on every sweep. That is what
+# absorbs a crashloop.
+#
+# An EVENT line is NOT normalized. `--event` names the lines whose BEHAVIOR firstmate must
+# judge against the constraints the project's own code declares, and there the NUMBER is the
+# signal: collapsing digits made "opened position 1 of 2 max" and "opened position 3 of 2 max"
+# the same key, so the benign first event absorbed the constraint breach that /observe exists
+# to catch. An event line is therefore suppressed only on an EXACT, byte-identical repeat.
+#
+# Keys carry their kind, and tabs are flattened, so an event key can never collide with an
+# anomaly key and no key can be confused with the ledger's own field separator.
+matched_keys() {  # <matched lines> <event ere> -> the SET of ledger keys
+  local lines=$1 ev=$2 events='' others=$1
+  [ -n "$lines" ] || return 0
+  if [ -n "$ev" ]; then
+    events=$(printf '%s\n' "$lines" | grep -Ei -- "$ev" || true)
+    others=$(printf '%s\n' "$lines" | grep -Eiv -- "$ev" || true)
+  fi
+  {
+    [ -n "$events" ] && printf '%s\n' "$events" | tr '\t' ' ' | sed 's/^/E /'
+    [ -n "$others" ] && printf '%s\n' "$others" | sed 's/[0-9][0-9]*/N/g' | tr '\t' ' ' | sed 's/^/A /'
+  } | sort -u
 }
 
-# The suppression ledger, state/observe-<project>/reported-lines: one "<epoch>\t<normalized
-# line>" record per line firstmate has actually been woken with.
+# The suppression ledger, state/observe-<project>/reported-lines: one "<epoch>\t<key>" record
+# per matched line firstmate has actually been woken with.
 #
 # The unit of identity is the LINE, not the matched SET. Hashing the whole set and comparing
 # it with the last one cannot absorb a real incident: an error loop whose matched set VARIES
@@ -705,7 +727,7 @@ normalize_matched() {  # <matched lines> -> the SET of normalized lines
 # cooldown. A first occurrence is therefore never suppressed, and a new or changed anomaly
 # always wakes; only a problem already reported and still repeating is absorbed, and only for
 # a bounded window, so an incident that is still burning re-surfaces on its own.
-finding_has_unreported_line() {  # <session-dir> <normalized set>
+finding_has_unreported_line() {  # <session-dir> <key set>
   local sdir=$1 norm=$2 cutoff
   cutoff=$(( $(now_epoch) - REPEAT_COOLDOWN ))
   printf '%s\n' "$norm" | awk -v ledger="$sdir/reported-lines" -v cutoff="$cutoff" '
@@ -722,11 +744,14 @@ finding_has_unreported_line() {  # <session-dir> <normalized set>
     END { exit(fresh ? 0 : 1) }'
 }
 
-# Mark every line of a finding as reported NOW - all of them, because all of them ride in the
-# payload firstmate is about to read. Only a REPORTED line is stamped: an absorbed repeat
-# never refreshes the ledger, so the cooldown runs from the last wake and a still-burning
-# incident always re-surfaces on time instead of sliding forever.
-record_reported_lines() {  # <session-dir> <normalized set>
+# Mark as reported NOW exactly the lines that RIDE in the payload firstmate is about to read -
+# never the whole matched set, which the payload caps at maxlines. Stamping a line that was
+# truncated out of the evidence claimed firstmate had been woken with a line it never saw, so
+# a later sweep carrying only that line was absorbed and it was never seen at all. Only a
+# REPORTED line is stamped: an absorbed repeat never refreshes the ledger, so the cooldown runs
+# from the last wake and a still-burning incident always re-surfaces on time instead of sliding
+# forever.
+record_reported_lines() {  # <session-dir> <key set>
   local sdir=$1 norm=$2 now
   now=$(now_epoch)
   # The lines reported now are prepended and the first record of a line wins, so the ledger
@@ -757,8 +782,8 @@ cmd_poll() {
   [ -n "$proj" ] || die "poll needs a project name"
   proj=$(require_project_name "$proj") || exit 1
   local sdir sfile source anomaly event ignore silence maxlines pids
-  local new window filtered anom_lines event_lines matched n_new n_win n_anom n_event
-  local payload rel ts parts summary quiet_for normalized n_matched gone=0 unreachable=0
+  local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
+  local payload rel ts parts summary quiet_for n_matched gone=0 unreachable=0
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -853,6 +878,17 @@ cmd_poll() {
     fi
   fi
 
+  # What will actually ride in the payload's matched section: the newest maxlines of it,
+  # because the newest lines describe where the project has got to. Resolved HERE, before the
+  # suppression ledger, because only these lines may be recorded as reported - firstmate is
+  # never woken with the rest.
+  matched_shown=''
+  n_matched=0
+  if [ -n "$matched" ]; then
+    n_matched=$(printf '%s\n' "$matched" | grep -c '' || true)
+    matched_shown=$(printf '%s\n' "$matched" | tail -n "$maxlines")
+  fi
+
   # Nothing to say: benign traffic, or nothing new at all. Absorbing this silently is the
   # whole point of the check contract. Silence is a finding only when the captain said
   # output was expected AND the raw window really was empty.
@@ -875,11 +911,10 @@ cmd_poll() {
   # and no trace. A stop is never suppressed: it is reported exactly once by its own marker,
   # and it carries the final window.
   if [ "$gone" -eq 0 ] && [ -n "$matched" ]; then
-    normalized=$(normalize_matched "$matched")
-    if ! finding_has_unreported_line "$sdir" "$normalized"; then
+    if ! finding_has_unreported_line "$sdir" "$(matched_keys "$matched" "$event")"; then
       exit 0
     fi
-    record_reported_lines "$sdir" "$normalized"
+    record_reported_lines "$sdir" "$(matched_keys "$matched_shown" "$event")"
   fi
 
   payload=''
@@ -897,14 +932,12 @@ cmd_poll() {
       [ "$gone" -eq 1 ] && printf '# process: stopped (pid %s no longer running); this is its FINAL log window\n' "${pids// /,}"
       [ "$gone" -eq 1 ] && [ "$unreachable" -eq 1 ] && printf '# note: the log source was also unreachable on this read\n'
       printf '# new lines: %s (anomalies %s, events %s)\n' "$n_new" "$n_anom" "$n_event"
-      n_matched=0
-      [ -n "$matched" ] && n_matched=$(printf '%s\n' "$matched" | grep -c '' || true)
       if [ "$n_matched" -gt "$maxlines" ]; then
         printf '\n## matched (last %s of %s; truncated)\n' "$maxlines" "$n_matched"
       else
         printf '\n## matched\n'
       fi
-      [ -n "$matched" ] && printf '%s\n' "$matched" | tail -n "$maxlines"
+      [ -n "$matched_shown" ] && printf '%s\n' "$matched_shown"
       printf '\n## window (capped at %s lines)\n' "$maxlines"
       [ -n "$window" ] && printf '%s\n' "$window" | tail -n "$maxlines"
     } > "$payload"

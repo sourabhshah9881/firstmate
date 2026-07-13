@@ -68,7 +68,15 @@
 #                every poll - a permanent duplicate storm - because the stored cursor tail
 #                sat in the middle of the new window and no overlap could ever be found
 #           (ff) the per-check stamp the watcher actually writes is the one arm and stop
-#                remove, even for a project name containing a dot
+#                remove, even for a project name containing a dot, and two permitted names
+#                can never collapse onto one stamp
+#           (gg) an --event line is suppressed only on an EXACT repeat. Digit-normalizing it
+#                made "opened position 1 of 2 max" and "opened position 3 of 2 max" the same
+#                finding, so the benign first event absorbed the constraint breach - the very
+#                discrepancy /observe exists to catch. An anomaly keeps its normalization.
+#           (hh) only the matched lines that RIDE in the capped payload are recorded as
+#                reported: a line truncated out of the evidence was marked seen, so a later
+#                sweep carrying only that line was absorbed and firstmate never saw it at all
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -800,19 +808,22 @@ pass "poll: a cmd: window larger than the cursor keep re-emits nothing, so a dup
 
 # --- (ff) the per-check stamp is the one the watcher actually writes -----------
 #
-# The watcher names each check's cadence stamp by mapping EVERY dot in the shim's file name
-# to an underscore. fm-observe.sh hand-built that name and mapped only the extension's dots,
-# so for a project whose name carries a dot the two disagreed: stop removed a path that never
+# fm-observe.sh hand-built the watcher's cadence stamp name instead of deriving it, so for a
+# project whose name carries a dot the two spellings disagreed: stop removed a path that never
 # existed, the watcher's real stamp survived, and a re-armed session's first poll was delayed
-# by a whole cadence period. One owner (bin/fm-check-lib.sh) derives it for both.
+# by a whole cadence period. One owner (bin/fm-check-lib.sh) derives it for both, so the stamp
+# is asked of that owner here too rather than re-spelled in this test.
+stamp_of() {  # <check-script path> -> the stamp bin/fm-watch.sh's sweep writes for it
+  bash -c '. "$1"; fm_check_stamp "$2" "$3"' _ "$ROOT/bin/fm-check-lib.sh" "$HOME_DIR/state" "$1"
+}
+
 new_home dotted
 mkdir -p "$HOME_DIR/projects/my.app"
 observe arm my.app --source "file:$LOG" >/dev/null
 SHIM="$HOME_DIR/state/observe-my.app.check.sh"
 assert_present "$SHIM" "(ff) a dotted project name must still arm its shim"
 
-# The stamp exactly as bin/fm-watch.sh's check sweep writes it.
-STAMP="$HOME_DIR/state/.last-check-$(basename "$SHIM" | tr '.' '_')"
+STAMP=$(stamp_of "$SHIM")
 : > "$STAMP"
 observe stop my.app >/dev/null
 assert_absent "$STAMP" \
@@ -821,4 +832,77 @@ assert_absent "$STAMP" \
 : > "$STAMP"
 observe arm my.app --source "file:$LOG" >/dev/null
 assert_absent "$STAMP" "(ff) a re-arm must clear a stale cadence stamp so its first poll is immediate"
+
+# The same name mapped injectively: an underscored sibling of a dotted project is a name the
+# system permits, and the two must never share one stamp - a shared stamp starves whichever
+# check the sweep did not run for a whole interval.
+mkdir -p "$HOME_DIR/projects/my_app"
+observe arm my_app --source "file:$LOG" >/dev/null
+[ "$(stamp_of "$HOME_DIR/state/observe-my_app.check.sh")" != "$STAMP" ] \
+  || fail "(ff) observing my.app and my_app must not share one cadence stamp"
 pass "arm/stop: the per-check cadence stamp is derived from one owner, so a dotted project name cannot strand it"
+
+# --- (gg) an --event line's NUMBER is the signal, so digits never suppress it ---
+#
+# Suppression normalizes digits, which is right for an anomaly (a crash's timestamp and
+# counter must not make the same crash look new every sweep) and WRONG for an event: --event
+# names the lines whose behavior firstmate judges against the constraints the project's code
+# declares, and there the number IS the finding. "opened position 1 of 2 max" and "opened
+# position 3 of 2 max" normalized to the same line, so the benign first event absorbed the
+# constraint breach - exactly the discrepancy /observe exists to catch.
+new_home event-digits
+observe arm app --source "file:$LOG" --event 'opened position' >/dev/null
+
+printf 'INFO opened position 1 of 2 max\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(gg) the first event must wake: got '$out'"
+
+printf 'INFO opened position 1 of 2 max\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(gg) a byte-identical repeated event must be absorbed: got '$out'"
+
+printf 'INFO opened position 3 of 2 max\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(gg) the constraint breach must WAKE, not be absorbed by the benign event: got '$out'"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "opened position 3 of 2 max" "$HOME_DIR/$payload" \
+  "(gg) the breaching event line must reach the payload firstmate reads"
+
+# An anomaly keeps its digit-normalized suppression, so the crashloop wake storm stays fixed.
+printf 'ERROR db timeout after 30s\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(gg) a first anomaly must wake: got '$out'"
+printf 'ERROR db timeout after 31s\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(gg) the same anomaly with a different counter must still be absorbed: got '$out'"
+pass "poll: an event line is suppressed only on an exact repeat, so a differ-by-number breach always wakes"
+
+# --- (hh) only the lines that RIDE in the payload are recorded as reported ------
+#
+# The matched section is capped at --max-lines, so on a burst the oldest matched lines are
+# truncated out of the evidence firstmate actually reads. Recording them as reported anyway
+# claimed firstmate had been woken with a line it never saw: if that line recurred with no
+# other fresh line beside it, the finding was absorbed and it was never seen at all.
+new_home ledger-cap
+observe arm app --source "file:$LOG" --max-lines 1 >/dev/null
+
+printf 'ERROR first failure\nERROR second failure\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(hh) the burst must wake: got '$out'"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "ERROR second failure" "$HOME_DIR/$payload" "(hh) the newest matched line must ride in the payload"
+grep -q "^ERROR first failure$" "$HOME_DIR/$payload" \
+  && fail "(hh) the capped matched section must have truncated the older line"
+
+# The truncated line recurs alone: firstmate was never woken with it, so it must wake now.
+printf 'ERROR first failure\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(hh) a matched line truncated out of the payload must not count as reported: got '$out'"
+assert_grep "ERROR first failure" "$HOME_DIR/$(printf '%s\n' "$out" | sed 's/.*-> //')" \
+  "(hh) the line firstmate never saw must now reach a payload"
+
+# A line that DID ride in the payload is still absorbed on its repeat.
+printf 'ERROR second failure\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(hh) a line already reported in a payload must stay absorbed: got '$out'"
+pass "poll: only the matched lines that ride in the payload are recorded as reported"

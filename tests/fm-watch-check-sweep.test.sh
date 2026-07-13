@@ -66,6 +66,13 @@ run_count() {  # <state> <name>
   grep -c '' "$1/ran-$2" 2>/dev/null || printf '0\n'
 }
 
+# The per-check cadence stamp, asked of the one owner of that name (bin/fm-check-lib.sh)
+# rather than re-spelled here: a test that hand-builds it would go on passing while the
+# watcher and the check writers drifted apart, which is the bug the library exists to stop.
+stamp_for() {  # <state> <check name, no extension>
+  bash -c '. "$1"; fm_check_stamp "$2" "$3"' _ "$ROOT/bin/fm-check-lib.sh" "$1" "$2.check.sh"
+}
+
 # Run the watcher until its first wake. The sweep is due immediately (no .last-check),
 # so this returns within a poll cycle.
 run_watcher_once() {  # <state> -> the printed wake reason
@@ -181,7 +188,7 @@ test_fast_sweep_does_not_amplify_an_undeclared_check() {
     || fail "the observation shim must poll at its own fast cadence, got $(run_count "$state" a-observe) run(s)"
   [ "$(run_count "$state" z-merge)" = "1" ] \
     || fail "a check with no declared interval must NOT be amplified by the fast sweep (the gh rate-limit bug): it ran $(run_count "$state" z-merge) times"
-  assert_present "$state/.last-check-a-observe_check_sh" \
+  assert_present "$(stamp_for "$state" a-observe)" \
     "the per-check cadence stamp must persist in state/ so it survives a watcher restart"
   pass "check sweep: a fast sweep speeds up only the check that declared it, not every check in the fleet"
 }
@@ -222,15 +229,41 @@ test_orphan_stamp_is_pruned() {
   state="$dir/state"
   write_chatty_check "$state" a-observe "observe app: 1 anomalies in 1 new log lines"
   # A stamp whose check is gone - what teardown leaves behind when it removes a task.
-  : > "$state/.last-check-gone-task_check_sh"
+  : > "$(stamp_for "$state" gone-task)"
 
   run_watcher_once "$state" >/dev/null
 
-  assert_absent "$state/.last-check-gone-task_check_sh" \
+  assert_absent "$(stamp_for "$state" gone-task)" \
     "a cadence stamp whose check no longer exists must be pruned by the sweep"
-  assert_present "$state/.last-check-a-observe_check_sh" \
+  assert_present "$(stamp_for "$state" a-observe)" \
     "a live check's stamp must survive the prune"
   pass "check sweep: a per-check cadence stamp never outlives the check it belongs to"
+}
+
+# --- two checks never share one stamp ------------------------------------------
+#
+# The stamp name must be injective over the names the system actually permits. A project name
+# may carry both a dot and an underscore (bin/fm-observe.sh's valid_project_name), and mapping
+# every dot to an underscore collapsed observe-my.app and observe-my_app onto ONE stamp: the
+# sweep that ran either one then skipped the other for a whole interval.
+
+test_stamp_name_is_injective() {
+  local dir state
+  dir=$(make_case stamp-injective)
+  state="$dir/state"
+  write_declared_check "$state" 'observe-my.app' 1 "observe my.app: 1 anomalies in 1 new log lines"
+  write_declared_check "$state" 'observe-my_app' 1 "observe my_app: 1 anomalies in 1 new log lines"
+
+  [ "$(stamp_for "$state" 'observe-my.app')" != "$(stamp_for "$state" 'observe-my_app')" ] \
+    || fail "two check names the system permits must never map to the same cadence stamp"
+
+  run_watcher_once "$state" >/dev/null
+
+  [ "$(run_count "$state" 'observe-my.app')" = "1" ] \
+    || fail "the dotted check must run on the sweep, got $(run_count "$state" 'observe-my.app') run(s)"
+  [ "$(run_count "$state" 'observe-my_app')" = "1" ] \
+    || fail "a check whose name collided with a sibling's stamp must still run, got $(run_count "$state" 'observe-my_app') run(s)"
+  pass "check sweep: two permitted check names can never share one cadence stamp and starve each other"
 }
 
 test_chatty_check_does_not_starve_a_later_check
@@ -239,3 +272,4 @@ test_last_check_marker_advances_on_a_firing_sweep
 test_fast_sweep_does_not_amplify_an_undeclared_check
 test_declared_interval_gates_a_chatty_check
 test_orphan_stamp_is_pruned
+test_stamp_name_is_injective
