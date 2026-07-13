@@ -75,9 +75,16 @@
 # matched lines vary from sweep to sweep - or shrink back to an already-reported subset - is
 # still absorbed, which a hash of the whole matched set could not do. That is what makes the
 # skill's "dispatch once, then absorb the repeats until it lands" mechanical rather than a hope.
-# An ANOMALY line is recorded with its digits collapsed, so a timestamp or a counter cannot
-# make the same crash look new every sweep; an EVENT line is recorded VERBATIM, because there
-# the number IS the signal (matched_keys owns the distinction).
+#
+# LINE IDENTITY (normalize_key owns it, and it is ONE rule for every matched line): a line is
+# the same finding as another when they differ only in VOLATILE NOISE. Volatile noise is a
+# timestamp (ISO, date, clock time), a uuid, a hex blob, and a digit run of FOUR OR MORE digits -
+# an id, an epoch, a sequence number. A digit run of THREE OR FEWER digits is a SMALL COUNTER and
+# is never normalized, because there the number IS the signal: "opened position 3 of 2 max" is a
+# breach of a constraint that "opened position 1 of 2 max" satisfies, and collapsing both to one
+# key let the benign event absorb the breach. So a crash recurring with a new timestamp and a new
+# order id is one finding and wakes once, while a differ-by-counter line is a different finding
+# and always wakes - whether it matched the anomaly regex, the event regex, or both.
 #
 # This script only ever READS a project. It never writes to one, and never starts,
 # stops, or restarts a project's process (AGENTS.md prime directive #1).
@@ -137,7 +144,8 @@ Usage:
       --cadence <secs>   how often the watcher samples the log while this session
                          is armed (default: 30; the fleet default is 300). Written
                          to config/observe.env and released by stop.
-      --max-lines <n>    cap on the stashed window (default: 200)
+      --max-lines <n>    cap on each section of the stashed payload (default: 200,
+                         minimum 1; a payload with no evidence is never a wake)
       --from-start       replay existing log content instead of starting at the
                          current end of the log (default: start at the end)
 
@@ -401,6 +409,9 @@ cmd_arm() {
   esac
   case "$silence" in ''|*[!0-9]*) die "--silence must be a whole number of seconds" ;; esac
   case "$maxlines" in ''|*[!0-9]*) die "--max-lines must be a whole number" ;; esac
+  # A cap of 0 would write a payload with no evidence in it at all, and record an empty ledger
+  # key, so every sweep would wake firstmate with nothing to read and no working suppression.
+  [ "$maxlines" -gt 0 ] || die "--max-lines must be at least 1"
   case "$cadence" in ''|*[!0-9]*) die "--cadence must be a whole number of seconds" ;; esac
   [ "$cadence" -gt 0 ] || die "--cadence must be at least 1 second"
 
@@ -685,32 +696,77 @@ any_pid_alive() {  # <pids>
   return 1
 }
 
-# The identity of a matched line in the suppression ledger, keyed by KIND because the two
-# kinds of match mean opposite things about their digits.
+# The identity of a matched line in the suppression ledger: the line with its VOLATILE NOISE
+# collapsed and NOTHING else, applied identically to every matched line whatever regex matched
+# it. Splitting the rule by kind - normalizing an anomaly's digits, keying an event verbatim -
+# could not work, because a line is routinely BOTH ("ERROR order 8821 rejected" is a crash and
+# an order event): keyed verbatim it carried its timestamp and its order id, so every occurrence
+# of one crashloop looked new and woke firstmate every sweep.
 #
-# An ANOMALY line is normalized - every digit run collapsed - so a timestamp, a counter, or
-# an order id cannot make the same recurring crash look new on every sweep. That is what
-# absorbs a crashloop.
+# Volatile, so collapsed: timestamps, uuids, hex blobs, and digit runs of FOUR OR MORE digits
+# (ids, epochs, sequence numbers). Semantic, so preserved: a digit run of THREE OR FEWER digits,
+# the small counter a declared constraint is stated in. That boundary is the whole rule.
 #
-# An EVENT line is NOT normalized. `--event` names the lines whose BEHAVIOR firstmate must
-# judge against the constraints the project's own code declares, and there the NUMBER is the
-# signal: collapsing digits made "opened position 1 of 2 max" and "opened position 3 of 2 max"
-# the same key, so the benign first event absorbed the constraint breach that /observe exists
-# to catch. An event line is therefore suppressed only on an EXACT, byte-identical repeat.
-#
-# Keys carry their kind, and tabs are flattened, so an event key can never collide with an
-# anomaly key and no key can be confused with the ledger's own field separator.
-matched_keys() {  # <matched lines> <event ere> -> the SET of ledger keys
-  local lines=$1 ev=$2 events='' others=$1
+# Tabs are flattened so a key can never be confused with the ledger's own field separator.
+normalize_key() {  # matched lines on stdin -> one ledger key per line, in order
+  tr '\t' ' ' | sed -E \
+    -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{1,2}:[0-9]{2}:[0-9]{2}([.,][0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?/<TS>/g' \
+    -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}/<DATE>/g' \
+    -e 's#[0-9]{4}/[0-9]{2}/[0-9]{2}#<DATE>#g' \
+    -e 's/[0-9]{1,2}:[0-9]{2}:[0-9]{2}([.,][0-9]+)?/<TIME>/g' \
+    -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<UUID>/g' \
+    -e 's/[0-9]{4,}/<ID>/g' \
+    -e 's/(0[xX])?[0-9a-fA-F]{8,}/<HEX>/g'
+}
+
+# "<key>\t<line>" per matched line, in window order, so the payload selection below can weigh a
+# line's identity and still print the line itself. The key never contains a tab, so the first
+# tab always splits the two.
+keyed_matched() {  # <matched lines> -> "<key>\t<line>" per line
+  local lines=$1
   [ -n "$lines" ] || return 0
-  if [ -n "$ev" ]; then
-    events=$(printf '%s\n' "$lines" | grep -Ei -- "$ev" || true)
-    others=$(printf '%s\n' "$lines" | grep -Eiv -- "$ev" || true)
-  fi
-  {
-    [ -n "$events" ] && printf '%s\n' "$events" | tr '\t' ' ' | sed 's/^/E /'
-    [ -n "$others" ] && printf '%s\n' "$others" | sed 's/[0-9][0-9]*/N/g' | tr '\t' ' ' | sed 's/^/A /'
-  } | sort -u
+  paste <(printf '%s\n' "$lines" | normalize_key) <(printf '%s\n' "$lines")
+}
+
+# The matched lines that will actually RIDE in the payload firstmate reads, capped at maxlines.
+#
+# The wake decision, the evidence, and the ledger must all be the same set of lines. A blind tail
+# broke that: an unreported line truncated out of the evidence still made the finding look fresh,
+# so firstmate was woken with a payload that did not contain the line it was woken for - and the
+# line was then never recorded, so it woke again, evidence-free, forever.
+#
+# So the not-yet-reported lines are kept FIRST (newest first, since the newest say where the
+# project has got to), and whatever room is left is filled with the newest already-reported ones
+# for context. Window order is preserved on the way out. Every fresh line the cap allows is
+# therefore present in the payload, and the gate below can read the selected set alone.
+select_payload_lines() {  # <session-dir> <keyed lines> <maxlines> -> the keyed lines to report
+  local sdir=$1 keyed=$2 keep=$3 cutoff
+  [ -n "$keyed" ] || return 0
+  cutoff=$(( $(now_epoch) - REPEAT_COOLDOWN ))
+  printf '%s\n' "$keyed" | awk -v ledger="$sdir/reported-lines" -v cutoff="$cutoff" -v keep="$keep" '
+    BEGIN {
+      while ((getline rec < ledger) > 0) {
+        at = rec; sub(/\t.*$/, "", at)
+        key = rec; sub(/^[^\t]*\t/, "", key)
+        if (at + 0 > seen[key]) seen[key] = at + 0
+      }
+      close(ledger)
+    }
+    {
+      row[NR] = $0
+      k = $0; sub(/\t.*$/, "", k)
+      fresh[NR] = (!(k in seen) || seen[k] < cutoff)
+    }
+    END {
+      if (NR <= keep) {
+        for (i = 1; i <= NR; i++) print row[i]
+        exit
+      }
+      n = 0
+      for (i = NR; i >= 1 && n < keep; i--) if (fresh[i]) { sel[i] = 1; n++ }
+      for (i = NR; i >= 1 && n < keep; i--) if (!(i in sel)) { sel[i] = 1; n++ }
+      for (i = 1; i <= NR; i++) if (i in sel) print row[i]
+    }'
 }
 
 # The suppression ledger, state/observe-<project>/reported-lines: one "<epoch>\t<key>" record
@@ -783,7 +839,7 @@ cmd_poll() {
   proj=$(require_project_name "$proj") || exit 1
   local sdir sfile source anomaly event ignore silence maxlines pids
   local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
-  local payload rel ts parts summary quiet_for n_matched gone=0 unreachable=0
+  local payload rel ts parts summary quiet_for n_matched keyed shown_keys gone=0 unreachable=0
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -798,6 +854,9 @@ cmd_poll() {
   pids=$(session_get "$sfile" pids)
   case "$silence" in ''|*[!0-9]*) silence=0 ;; esac
   case "$maxlines" in ''|*[!0-9]*) maxlines=200 ;; esac
+  # A session file written before the arm-time floor existed could still carry 0, and a payload
+  # with no evidence in it is never worth a wake.
+  [ "$maxlines" -gt 0 ] || maxlines=200
 
   # Whether the app stopped is decided here but REPORTED after the read below. A dying
   # process's last window - the traceback, the fatal error, the rejected order that
@@ -878,15 +937,18 @@ cmd_poll() {
     fi
   fi
 
-  # What will actually ride in the payload's matched section: the newest maxlines of it,
-  # because the newest lines describe where the project has got to. Resolved HERE, before the
-  # suppression ledger, because only these lines may be recorded as reported - firstmate is
-  # never woken with the rest.
+  # What will actually ride in the payload's matched section, resolved HERE, before the
+  # suppression gate: the wake decision, the evidence and the ledger are then all the same set
+  # of lines, so firstmate is never woken for a line the payload does not carry and never told
+  # it has seen one it never saw.
   matched_shown=''
+  shown_keys=''
   n_matched=0
   if [ -n "$matched" ]; then
     n_matched=$(printf '%s\n' "$matched" | grep -c '' || true)
-    matched_shown=$(printf '%s\n' "$matched" | tail -n "$maxlines")
+    keyed=$(select_payload_lines "$sdir" "$(keyed_matched "$matched")" "$maxlines")
+    matched_shown=$(printf '%s\n' "$keyed" | cut -f2-)
+    shown_keys=$(printf '%s\n' "$keyed" | cut -f1 | sort -u)
   fi
 
   # Nothing to say: benign traffic, or nothing new at all. Absorbing this silently is the
@@ -911,10 +973,10 @@ cmd_poll() {
   # and no trace. A stop is never suppressed: it is reported exactly once by its own marker,
   # and it carries the final window.
   if [ "$gone" -eq 0 ] && [ -n "$matched" ]; then
-    if ! finding_has_unreported_line "$sdir" "$(matched_keys "$matched" "$event")"; then
+    if ! finding_has_unreported_line "$sdir" "$shown_keys"; then
       exit 0
     fi
-    record_reported_lines "$sdir" "$(matched_keys "$matched_shown" "$event")"
+    record_reported_lines "$sdir" "$shown_keys"
   fi
 
   payload=''
@@ -924,8 +986,9 @@ cmd_poll() {
     # BOTH sections are capped at maxlines. An uncapped matched section is unbounded on a
     # cmd: source (MAX_BYTES clips a file: read, not a command's stdout), so a burst where
     # nearly every line matches would hand firstmate an arbitrarily large payload to read
-    # on exactly the wake that matters most. The tail is kept, because the newest lines are
-    # the ones that describe where the project has got to.
+    # on exactly the wake that matters most. The matched section keeps the lines this wake is
+    # actually FOR (select_payload_lines); the window keeps its tail, because the newest lines
+    # are the ones that describe where the project has got to.
     {
       printf '# observe %s - %s\n' "$proj" "$ts"
       printf '# source: %s\n' "$source"
@@ -933,7 +996,7 @@ cmd_poll() {
       [ "$gone" -eq 1 ] && [ "$unreachable" -eq 1 ] && printf '# note: the log source was also unreachable on this read\n'
       printf '# new lines: %s (anomalies %s, events %s)\n' "$n_new" "$n_anom" "$n_event"
       if [ "$n_matched" -gt "$maxlines" ]; then
-        printf '\n## matched (last %s of %s; truncated)\n' "$maxlines" "$n_matched"
+        printf '\n## matched (%s of %s; truncated, not-yet-reported lines kept first)\n' "$maxlines" "$n_matched"
       else
         printf '\n## matched\n'
       fi

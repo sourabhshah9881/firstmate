@@ -70,13 +70,18 @@
 #           (ff) the per-check stamp the watcher actually writes is the one arm and stop
 #                remove, even for a project name containing a dot, and two permitted names
 #                can never collapse onto one stamp
-#           (gg) an --event line is suppressed only on an EXACT repeat. Digit-normalizing it
-#                made "opened position 1 of 2 max" and "opened position 3 of 2 max" the same
-#                finding, so the benign first event absorbed the constraint breach - the very
-#                discrepancy /observe exists to catch. An anomaly keeps its normalization.
+#           (gg) ONE key rule for every matched line, collapsing only volatile noise. Keying an
+#                --event line verbatim and an anomaly normalized broke both ways: the flagship
+#                line matches BOTH regexes, so a crashloop kept its timestamp and order id and
+#                woke every sweep, while collapsing every digit made "opened position 1 of 2 max"
+#                and "opened position 3 of 2 max" one finding - so the benign event absorbed the
+#                constraint breach /observe exists to catch
 #           (hh) only the matched lines that RIDE in the capped payload are recorded as
-#                reported: a line truncated out of the evidence was marked seen, so a later
-#                sweep carrying only that line was absorbed and firstmate never saw it at all
+#                reported, and firstmate is never woken for a line the payload does not carry:
+#                a line truncated out of the evidence was marked seen, so a later sweep carrying
+#                only that line was absorbed and firstmate never saw it at all
+#           (ii) --max-lines 0 is refused: it would write a payload with no evidence in it and
+#                record an empty key, so every sweep would wake firstmate with nothing to read
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -589,12 +594,12 @@ pass "poll: an anomaly between repeated identical log lines is never dropped by 
 new_home repeat
 observe arm app --source "file:$LOG" >/dev/null
 
-printf 'ERROR db timeout after 30s\n' >> "$LOG"
+printf '2026-07-13T10:00:01 ERROR db timeout, order 8821 abandoned\n' >> "$LOG"
 out=$(check app)
 [ "$(nlines "$out")" = "1" ] || fail "(z) a first occurrence must ALWAYS wake: got '$out'"
 
-# The same problem, one sweep later: a different timestamp/counter, the same finding.
-printf 'ERROR db timeout after 31s\n' >> "$LOG"
+# The same problem, one sweep later: a new timestamp and a new order id, the same finding.
+printf '2026-07-13T10:00:31 ERROR db timeout, order 8822 abandoned\n' >> "$LOG"
 out=$(check app)
 [ -z "$out" ] || fail "(z) the same recurring finding must be absorbed, not re-woken: got '$out'"
 
@@ -842,16 +847,18 @@ observe arm my_app --source "file:$LOG" >/dev/null
   || fail "(ff) observing my.app and my_app must not share one cadence stamp"
 pass "arm/stop: the per-check cadence stamp is derived from one owner, so a dotted project name cannot strand it"
 
-# --- (gg) an --event line's NUMBER is the signal, so digits never suppress it ---
+# --- (gg) volatile noise is absorbed, a semantic counter never is ---------------
 #
-# Suppression normalizes digits, which is right for an anomaly (a crash's timestamp and
-# counter must not make the same crash look new every sweep) and WRONG for an event: --event
-# names the lines whose behavior firstmate judges against the constraints the project's code
-# declares, and there the number IS the finding. "opened position 1 of 2 max" and "opened
-# position 3 of 2 max" normalized to the same line, so the benign first event absorbed the
-# constraint breach - exactly the discrepancy /observe exists to catch.
+# One normalization rule keys every matched line, and it collapses only VOLATILE NOISE:
+# timestamps, uuids, hex blobs, and digit runs of four or more (ids, epochs, sequence numbers).
+# A digit run of three or fewer is a small counter, and there the number IS the finding: a
+# constraint declared as "at most 2 positions" is breached by "opened position 3 of 2 max" and
+# satisfied by "opened position 1 of 2 max". Splitting the rule by KIND instead - normalizing an
+# anomaly, keying an event verbatim - could not hold, because the flagship line is BOTH: an
+# order-rejection crash matches the anomaly regex AND the event regex, and keyed verbatim it
+# carried its timestamp and order id, so one crashloop woke firstmate every single sweep.
 new_home event-digits
-observe arm app --source "file:$LOG" --event 'opened position' >/dev/null
+observe arm app --source "file:$LOG" --event 'position|order' >/dev/null
 
 printf 'INFO opened position 1 of 2 max\n' >> "$LOG"
 out=$(check app)
@@ -859,7 +866,7 @@ out=$(check app)
 
 printf 'INFO opened position 1 of 2 max\n' >> "$LOG"
 out=$(check app)
-[ -z "$out" ] || fail "(gg) a byte-identical repeated event must be absorbed: got '$out'"
+[ -z "$out" ] || fail "(gg) a repeated identical event must be absorbed: got '$out'"
 
 printf 'INFO opened position 3 of 2 max\n' >> "$LOG"
 out=$(check app)
@@ -868,14 +875,30 @@ payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
 assert_grep "opened position 3 of 2 max" "$HOME_DIR/$payload" \
   "(gg) the breaching event line must reach the payload firstmate reads"
 
-# An anomaly keeps its digit-normalized suppression, so the crashloop wake storm stays fixed.
-printf 'ERROR db timeout after 30s\n' >> "$LOG"
+# The breach must survive the overlap too: a line that matches BOTH regexes is keyed by the same
+# rule as any other, so its small counter is still the signal.
+printf 'ERROR: opened position 1 of 2 max\n' >> "$LOG"
 out=$(check app)
-[ "$(nlines "$out")" = "1" ] || fail "(gg) a first anomaly must wake: got '$out'"
-printf 'ERROR db timeout after 31s\n' >> "$LOG"
+[ "$(nlines "$out")" = "1" ] || fail "(gg) a benign anomaly+event line must wake the first time: got '$out'"
+printf 'ERROR: opened position 3 of 2 max\n' >> "$LOG"
 out=$(check app)
-[ -z "$out" ] || fail "(gg) the same anomaly with a different counter must still be absorbed: got '$out'"
-pass "poll: an event line is suppressed only on an exact repeat, so a differ-by-number breach always wakes"
+[ "$(nlines "$out")" = "1" ] \
+  || fail "(gg) a breach that also matches the anomaly regex must never be absorbed by its benign sibling: got '$out'"
+assert_grep "ERROR: opened position 3 of 2 max" "$HOME_DIR/$(printf '%s\n' "$out" | sed 's/.*-> //')" \
+  "(gg) the breaching anomaly+event line must reach the payload"
+
+# ...and the crashloop stays absorbed, even though that line matches both regexes too: it recurs
+# with a new timestamp and a new order id, which are noise, and nothing else changes.
+printf '2026-07-13T10:00:01 ERROR order 8821 rejected: insufficient margin\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(gg) the first crash must wake: got '$out'"
+printf '2026-07-13T10:00:31 ERROR order 8822 rejected: insufficient margin\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(gg) a crash recurring with only a new timestamp and order id must be absorbed: got '$out'"
+printf '2026-07-13T10:01:01 ERROR order 8823 rejected: insufficient margin\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(gg) the crashloop must stay absorbed sweep after sweep: got '$out'"
+pass "poll: volatile noise is absorbed as one finding, while a differ-by-counter breach always wakes"
 
 # --- (hh) only the lines that RIDE in the payload are recorded as reported ------
 #
@@ -905,4 +928,41 @@ assert_grep "ERROR first failure" "$HOME_DIR/$(printf '%s\n' "$out" | sed 's/.*-
 printf 'ERROR second failure\n' >> "$LOG"
 out=$(check app)
 [ -z "$out" ] || fail "(hh) a line already reported in a payload must stay absorbed: got '$out'"
-pass "poll: only the matched lines that ride in the payload are recorded as reported"
+
+# The other half of the same contract: the wake and the evidence must agree. A blind tail could
+# wake firstmate FOR a line and then truncate that very line out of the payload it is told to
+# read - an evidence-free wake, repeated forever, because the line was never recorded either.
+# The not-yet-reported lines are kept first, so the line the wake is for is always in the payload.
+new_home ledger-evidence
+observe arm app --source "file:$LOG" --max-lines 1 >/dev/null
+
+printf 'ERROR known repeat\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(hh) the first occurrence must wake: got '$out'"
+
+# One poll, two matched lines, cap of one: the OLDER line is the new problem and the newer one is
+# already reported. The wake is for the older line, so the older line is what must ride.
+printf 'ERROR brand new\nERROR known repeat\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(hh) a genuinely new line must wake even when a known one is newer: got '$out'"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "ERROR brand new" "$HOME_DIR/$payload" \
+  "(hh) firstmate must never be woken for a line the capped payload does not carry"
+
+printf 'ERROR brand new\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(hh) the line that rode in the payload must now be absorbed: got '$out'"
+pass "poll: the wake decision, the payload evidence and the ledger are all the same set of lines"
+
+# --- (ii) --max-lines 0 is refused --------------------------------------------
+#
+# A cap of zero writes a payload with an empty matched section and an empty window, records an
+# empty ledger key, and still prints a wake line - so every cadence period costs a firstmate turn
+# with nothing to read and no suppression that can ever bite.
+new_home maxlines-zero
+observe arm app --source "file:$LOG" --max-lines 0 >/dev/null 2>&1 \
+  && fail "(ii) arm must refuse --max-lines 0"
+assert_absent "$HOME_DIR/state/observe-app.check.sh" "(ii) a refused cap must not have armed a shim"
+observe arm app --source "file:$LOG" --max-lines 1 >/dev/null \
+  || fail "(ii) the smallest usable cap must still be accepted"
+pass "arm: --max-lines 0 is refused, so an evidence-free wake every cadence period is impossible"
