@@ -85,6 +85,9 @@
 # key let the benign event absorb the breach. So a crash recurring with a new timestamp and a new
 # order id is one finding and wakes once, while a differ-by-counter line is a different finding
 # and always wakes - whether it matched the anomaly regex, the event regex, or both.
+# The rules run longest volatile form first - timestamp, then uuid, then hex blob, then bare digit
+# run - so each collapses WHOLE and no narrower rule can bite a longer token into pieces that no
+# later rule still recognizes, which would leave the key varying with the very id it must erase.
 #
 # This script only ever READS a project. It never writes to one, and never starts,
 # stops, or restarts a project's process (AGENTS.md prime directive #1).
@@ -715,8 +718,8 @@ normalize_key() {  # matched lines on stdin -> one ledger key per line, in order
     -e 's#[0-9]{4}/[0-9]{2}/[0-9]{2}#<DATE>#g' \
     -e 's/[0-9]{1,2}:[0-9]{2}:[0-9]{2}([.,][0-9]+)?/<TIME>/g' \
     -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<UUID>/g' \
-    -e 's/[0-9]{4,}/<ID>/g' \
-    -e 's/(0[xX])?[0-9a-fA-F]{8,}/<HEX>/g'
+    -e 's/(0[xX])?[0-9a-fA-F]{8,}/<HEX>/g' \
+    -e 's/[0-9]{4,}/<ID>/g'
 }
 
 # "<key>\t<line>" per matched line, in window order, so the payload selection below can weigh a

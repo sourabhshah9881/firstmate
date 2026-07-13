@@ -898,6 +898,20 @@ out=$(check app)
 printf '2026-07-13T10:01:01 ERROR order 8823 rejected: insufficient margin\n' >> "$LOG"
 out=$(check app)
 [ -z "$out" ] || fail "(gg) the crashloop must stay absorbed sweep after sweep: got '$out'"
+
+# The same crashloop carrying a 32-char trace id, the commonest shape of all. A hex blob routinely
+# contains a run of four or more digits, so a bare-digit rule applied before the hex rule split the
+# id and left fragments too short for the hex rule to collapse - the key still varied with the id,
+# and the ledger never matched it. The rules run longest volatile form first for exactly this.
+printf '2026-07-13T11:00:01 ERROR request f47ac10b58cc4372a5670e02b2c3d479 failed: db refused\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(gg) the first trace-id crash must wake: got '$out'"
+printf '2026-07-13T11:00:31 ERROR request 9c2b7e41aa3d4f8e91d0b6c5a7e2f13d failed: db refused\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(gg) a crash recurring with only a fresh trace id must be absorbed: got '$out'"
+printf '2026-07-13T11:01:01 ERROR request 3fd8a91ce70b42d5b1c9e807f6a4d2be failed: db refused\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(gg) the trace-id crashloop must stay absorbed sweep after sweep: got '$out'"
 pass "poll: volatile noise is absorbed as one finding, while a differ-by-counter breach always wakes"
 
 # --- (hh) only the lines that RIDE in the payload are recorded as reported ------
