@@ -15,7 +15,11 @@ HARNESS=
 READ_ONLY=0
 AFK=0
 X_MODE=0
-OBSERVE=0
+# Empty means "the caller did not say", which is what triggers the discovery fallback below.
+# A caller-supplied 0 is a real answer - "I counted, there are none" - and must never be
+# overridden by a rescan, or a home whose only session already released itself gets told it
+# has work needing a live watcher.
+OBSERVE=
 REPAIR_LINE=0
 QUEUE_PENDING=0
 
@@ -116,10 +120,15 @@ fi
 # Armed observation sessions are discovered from state/ when the caller did not
 # count them, so an emitted block is right even for a caller that predates the
 # flag. An armed session needs a live watcher exactly like an in-flight task: its
-# log sample only ever runs from the watcher's check sweep.
-if [ "$OBSERVE" -eq 0 ]; then
+# log sample only ever runs from the watcher's check sweep. A RELEASED session
+# (bin/fm-observe.sh gave its shim and its share of the fleet cadence back once the
+# observed process died) has no shim left to run, so it is not counted here - exactly
+# as bin/fm-supervision-lib.sh does not count it as supervised work.
+if [ -z "$OBSERVE" ]; then
+  OBSERVE=0
   for observe_session in "$STATE"/observe-*/session; do
     [ -f "$observe_session" ] || continue
+    [ -e "${observe_session%/session}/released" ] && continue
     OBSERVE=$((OBSERVE + 1))
   done
 fi

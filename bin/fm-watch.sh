@@ -47,6 +47,9 @@ mkdir -p "$STATE"
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# The check contract's per-check stamp naming, shared with the scripts that WRITE checks.
+# shellcheck source=bin/fm-check-lib.sh
+. "$SCRIPT_DIR/fm-check-lib.sh"
 # Shared wake classifier (captain-relevant verbs + signal/stale/heartbeat
 # predicates), the SAME library the away-mode daemon uses, so the triage policy
 # has one definition.
@@ -149,9 +152,11 @@ check_declared_interval() {  # <check-script>
 }
 
 # Per-check last-run stamp. Keyed by file name so it survives a watcher restart, exactly
-# like the global .last-check marker it refines.
+# like the global .last-check marker it refines. The naming rule lives in fm-check-lib.sh
+# because a check's WRITER must remove the stamp with the check (bin/fm-observe.sh's stop
+# and self-release), and two hand-built spellings of it drift.
 check_stamp() {  # <check-script>
-  printf '%s/.last-check-%s' "$STATE" "$(basename "$1" | tr '.' '_')"
+  fm_check_stamp "$STATE" "$1"
 }
 SIGNAL_GRACE=${FM_SIGNAL_GRACE:-30}   # seconds to linger after a signal so trailing
                                       # signals (a status write, then the same turn's

@@ -60,6 +60,15 @@
 #           (bb) the matched payload is capped like the window, so an incident that matches
 #                on nearly every line cannot blow up the wake that matters most
 #           (cc) a project name that would escape state/ is refused before any path is built
+#           (dd) suppression survives an incident whose matched SET varies from sweep to
+#                sweep, and one that shrinks back to an already-reported subset. Hashing the
+#                whole set defeated both: the hash changed every sweep, so the error loop it
+#                was built to absorb woke firstmate every single sweep.
+#           (ee) a cmd: window LARGER than the cursor keep re-emitted its entire contents on
+#                every poll - a permanent duplicate storm - because the stored cursor tail
+#                sat in the middle of the new window and no overlap could ever be found
+#           (ff) the per-check stamp the watcher actually writes is the one arm and stop
+#                remove, even for a project name containing a dot
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -695,3 +704,121 @@ assert_present "$CANARY" "(cc) a refused name must never have reached rm -rf"
 [ -z "$(find "$TMP_ROOT/traversal/state" -mindepth 1 -maxdepth 1 2>/dev/null)" ] \
   || fail "(cc) a refused name must not have created any session state"
 pass "arm/poll/status/stop: a project name that would escape state/ is refused before any path is built"
+
+# --- (dd) suppression holds when the matched set VARIES -----------------------
+#
+# A real error loop does not repeat one identical matched set. A primary error fires every
+# sweep while a secondary flaps in and out, so the SET changes on every sweep - and a
+# whole-set hash therefore changed on every sweep too, waking firstmate every cadence period
+# in exactly the incident the suppression exists to absorb. The unit of identity has to be
+# the LINE: nothing already reported wakes again, and anything new always does.
+new_home varyingset
+observe arm app --source "file:$LOG" >/dev/null
+
+printf 'ERROR primary down at 10:00:01\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(dd) the first occurrence must wake: got '$out'"
+
+# The secondary joins: a genuinely new anomaly, so this MUST wake.
+printf 'ERROR primary down at 10:00:31\nERROR secondary flapping\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(dd) a new anomaly alongside a known one must wake: got '$out'"
+
+# The secondary drops out again: the set SHRANK back to an already-reported subset, which is
+# not a new problem.
+printf 'ERROR primary down at 10:01:01\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(dd) a set that shrank back to an already-reported subset must be absorbed: got '$out'"
+
+# ...and back, and out again, sweep after sweep: the incident is unchanged, so it stays quiet.
+printf 'ERROR primary down at 10:01:31\nERROR secondary flapping\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(dd) a varying-but-known matched set must be absorbed, not woken on: got '$out'"
+printf 'ERROR primary down at 10:02:01\n' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(dd) the flapping incident must stay absorbed: got '$out'"
+
+# A third, genuinely new error still always gets through.
+printf 'ERROR primary down at 10:02:31\nERROR disk full\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(dd) a brand new anomaly must wake even mid-incident: got '$out'"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "ERROR disk full" "$HOME_DIR/$payload" "(dd) the new anomaly must reach the payload"
+pass "poll: a recurring incident whose matched set varies (or shrinks) is absorbed, and a new anomaly always wakes"
+
+# --- (ee) a cmd: window larger than the cursor keep ---------------------------
+#
+# The cursor kept only a TAIL of the previous window. A source returning a window longer than
+# that tail - an HTTP /logs endpoint handing back the last 1000 entries - put the stored tail
+# in the MIDDLE of the next window, where the head-anchored overlap search can never find it.
+# Overlap resolved to 0 and the WHOLE window was re-emitted as new, on every single poll:
+# wrong counts, oversized payloads, and repeated wakes, forever. The cursor is the whole
+# window now, so the overlap resolves whatever the window's size.
+new_home bigwindow
+BIG="$HOME_DIR/big.log"
+: > "$BIG"
+for i in $(seq 1 600); do printf 'tick %s ok\n' "$i" >> "$BIG"; done
+observe arm app --source "cmd:tail -n 600 $BIG" >/dev/null
+
+out=$(check app)
+[ -z "$out" ] || fail "(ee) an unchanged 600-line window must emit NOTHING: got '$out'"
+out=$(check app)
+[ -z "$out" ] || fail "(ee) a second identical poll of a large window must still emit nothing: got '$out'"
+
+# The window rolls forward by one line: only that line is new.
+printf 'ERROR boom\n' >> "$BIG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(ee) the one genuinely new line must wake exactly once: got '$out'"
+assert_contains "$out" "in 1 new log lines" \
+  "(ee) only the new line may count as new; the whole window must not be re-emitted"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "ERROR boom" "$HOME_DIR/$payload" "(ee) the new line must reach the payload"
+
+out=$(check app)
+[ -z "$out" ] || fail "(ee) the consumed large window must not re-wake: got '$out'"
+
+# The cursor is byte-capped like a file: read, and that clip is the one place a whole-window
+# cursor could still go wrong: a partial line left at the head would never match the same
+# line in the next window, so one line would re-emit forever. The clip is on whole lines.
+new_home clipped
+CLIP="$HOME_DIR/clip.log"
+: > "$CLIP"
+for i in $(seq 1 500); do printf 'tick %s padded out so the window comfortably exceeds the byte cap\n' "$i" >> "$CLIP"; done
+export FM_OBSERVE_MAX_BYTES=4096
+observe arm app --source "cmd:tail -n 500 $CLIP" >/dev/null
+
+out=$(check app)
+[ -z "$out" ] || fail "(ee) an unchanged window past the byte cap must emit nothing: got '$out'"
+printf 'ERROR clipped boom\n' >> "$CLIP"
+out=$(check app)
+assert_contains "$out" "in 1 new log lines" \
+  "(ee) only the new line may survive the byte clip; a partial head line must not re-emit"
+out=$(check app)
+[ -z "$out" ] || fail "(ee) the consumed byte-clipped window must not re-wake: got '$out'"
+unset FM_OBSERVE_MAX_BYTES
+pass "poll: a cmd: window larger than the cursor keep re-emits nothing, so a duplicate storm is impossible"
+
+# --- (ff) the per-check stamp is the one the watcher actually writes -----------
+#
+# The watcher names each check's cadence stamp by mapping EVERY dot in the shim's file name
+# to an underscore. fm-observe.sh hand-built that name and mapped only the extension's dots,
+# so for a project whose name carries a dot the two disagreed: stop removed a path that never
+# existed, the watcher's real stamp survived, and a re-armed session's first poll was delayed
+# by a whole cadence period. One owner (bin/fm-check-lib.sh) derives it for both.
+new_home dotted
+mkdir -p "$HOME_DIR/projects/my.app"
+observe arm my.app --source "file:$LOG" >/dev/null
+SHIM="$HOME_DIR/state/observe-my.app.check.sh"
+assert_present "$SHIM" "(ff) a dotted project name must still arm its shim"
+
+# The stamp exactly as bin/fm-watch.sh's check sweep writes it.
+STAMP="$HOME_DIR/state/.last-check-$(basename "$SHIM" | tr '.' '_')"
+: > "$STAMP"
+observe stop my.app >/dev/null
+assert_absent "$STAMP" \
+  "(ff) stop must retire the cadence stamp the watcher actually writes, or a re-arm waits out a spent interval"
+
+: > "$STAMP"
+observe arm my.app --source "file:$LOG" >/dev/null
+assert_absent "$STAMP" "(ff) a re-arm must clear a stale cadence stamp so its first poll is immediate"
+pass "arm/stop: the per-check cadence stamp is derived from one owner, so a dotted project name cannot strand it"

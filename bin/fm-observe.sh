@@ -45,10 +45,11 @@
 # SOURCES:
 #   file:<path>   tail a log file by byte offset; survives truncation and rotation
 #   cmd:<shell>   stdout of a bounded shell command is the recent log window; the cursor
-#                 is the PREVIOUS window, and the new lines are whatever follows the two
-#                 windows' overlap, so an overlapping window re-emits nothing and a line
-#                 hidden between repeated identical lines is never dropped (read_cmd_source
-#                 owns the reconciliation). This covers HTTP log endpoints, e.g.
+#                 is the whole PREVIOUS window, and the new lines are whatever follows the
+#                 two windows' overlap, so an overlapping window re-emits nothing whatever
+#                 its size, and a line hidden between repeated identical lines is never
+#                 dropped (read_cmd_source owns the reconciliation). This covers HTTP log
+#                 endpoints, e.g.
 #                 cmd:curl -sS --max-time 5 http://127.0.0.1:5000/api/logs | jq -r '.logs[]?'
 #
 # WHAT COUNTS AS NOTEWORTHY (cheap bash triage; firstmate does the judging):
@@ -58,7 +59,7 @@
 #   - the log source went unreachable, or every recorded pid died (the app stopped)
 #   - silence past --silence seconds, when output was expected
 # Everything else is absorbed silently, as is a repeat of a finding already reported (see
-# the fingerprint below). Matching is case-insensitive ERE.
+# the suppression ledger below). Matching is case-insensitive ERE.
 #
 # On a wake, the full new window is stashed at state/observe-<project>/pending/<ts>.log
 # and the one printed line points at it, so the wake reason stays compact and firstmate
@@ -67,12 +68,14 @@
 # the very wake that matters most.
 #
 # A project stuck in an error loop emits a fresh matching line every sweep, and each wake
-# costs a full firstmate turn. So a finding is fingerprinted (its matched lines, with
-# digits normalized away so timestamps and counters do not defeat the comparison): an
-# UNCHANGED finding wakes once and is then absorbed until it changes or
-# FM_OBSERVE_REPEAT_COOLDOWN seconds have passed. A new or changed finding always wakes,
-# and a first occurrence is never suppressed. That is what makes the skill's "dispatch
-# once, then absorb the repeats until it lands" mechanical rather than a hope.
+# costs a full firstmate turn. So every matched line firstmate is woken with is recorded,
+# normalized (digits collapsed, so timestamps and counters do not defeat the comparison), in
+# a per-session ledger: a finding wakes only when it carries a line NOT already reported
+# within FM_OBSERVE_REPEAT_COOLDOWN seconds. A new or changed anomaly always wakes, a first
+# occurrence is never suppressed, and an incident whose matched lines vary from sweep to
+# sweep - or shrink back to an already-reported subset - is still absorbed, which a hash of
+# the whole matched set could not do. That is what makes the skill's "dispatch once, then
+# absorb the repeats until it lands" mechanical rather than a hope.
 #
 # This script only ever READS a project. It never writes to one, and never starts,
 # stops, or restarts a project's process (AGENTS.md prime directive #1).
@@ -86,15 +89,18 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 DATA="$FM_HOME/data"
 PROJECTS="$FM_HOME/projects"
 
+# The watcher gates each check on a per-check stamp it names itself, and the shim's writer
+# must retire that stamp with the shim; fm_check_stamp is the one owner of that name.
+# shellcheck source=bin/fm-check-lib.sh
+. "$SCRIPT_DIR/fm-check-lib.sh"
+
 SOURCE_TIMEOUT=${FM_OBSERVE_SOURCE_TIMEOUT:-10}
 MAX_BYTES=${FM_OBSERVE_MAX_BYTES:-262144}
 PENDING_KEEP=${FM_OBSERVE_PENDING_KEEP:-20}
-# Lines of the previous cmd-source window kept as the cursor. It is the whole window (not
-# a short fingerprint) because reconciling two rolling windows needs the overlap, not a
-# marker: see read_cmd_source.
-CURSOR_KEEP=${FM_OBSERVE_CURSOR_LINES:-500}
-# Seconds an UNCHANGED finding stays absorbed after it has woken firstmate once.
+# Seconds an ALREADY-REPORTED finding stays absorbed after it has woken firstmate once.
 REPEAT_COOLDOWN=${FM_OBSERVE_REPEAT_COOLDOWN:-900}
+# Normalized matched lines kept in the suppression ledger; the newest survive.
+LEDGER_KEEP=${FM_OBSERVE_LEDGER_LINES:-1000}
 # Seconds between watcher check sweeps while a session is armed. The watcher's own poll
 # cycle (FM_POLL, default 15s) is the real floor on responsiveness, so a cadence below it
 # buys nothing.
@@ -312,10 +318,12 @@ require_project_name() {  # <name> -> the name, or die
 session_dir() { printf '%s/observe-%s\n' "$STATE" "$1"; }
 session_file() { printf '%s/session\n' "$(session_dir "$1")"; }
 shim_file() { printf '%s/observe-%s.check.sh\n' "$STATE" "$1"; }
-# The watcher's per-check cadence stamp for this session's shim (bin/fm-watch.sh
-# check_stamp). Removed with the shim, so a re-arm polls immediately instead of waiting
-# out the interval a previous session already spent.
-shim_stamp_file() { printf '%s/.last-check-observe-%s_check_sh\n' "$STATE" "$1"; }
+# The watcher's per-check cadence stamp for this session's shim, derived through the
+# contract's own owner (bin/fm-check-lib.sh) rather than re-spelled here - a name that maps
+# differently, such as a project name containing a dot, made the two spellings disagree, and
+# the stamp the watcher actually wrote then survived a stop. Removed with the shim, so a
+# re-arm polls immediately instead of waiting out the interval a previous session spent.
+shim_stamp_file() { fm_check_stamp "$STATE" "$(shim_file "$1")"; }
 # Written when a session is released because the observed process is gone: its shim and
 # its share of the fleet cadence are given back, while the session file and the findings
 # journal stay as the record the captain re-arms from.
@@ -422,11 +430,11 @@ cmd_arm() {
   # marker a re-arm can INHERIT from a previous session (prime_cursor leaves it when
   # a cmd: source was unreachable at arm), and a stale one makes the next real window
   # be swallowed as a baseline - which would silently eat the very replay --from-start
-  # exists to give. `released` and the repeat-suppression fingerprint are cleared for
+  # exists to give. `released` and the repeat-suppression ledger are cleared for
   # the same reason: a re-arm is a NEW session, so a previous session's death or its
-  # already-reported finding must never silence this one.
+  # already-reported findings must never silence this one.
   rm -f "$sdir/reported-gone" "$sdir/reported-silence" "$sdir/reported-unreachable" \
-    "$sdir/needs-prime" "$sdir/released" "$sdir/last-finding" "$sdir/last-finding-at"
+    "$sdir/needs-prime" "$sdir/released" "$sdir/reported-lines" "$sdir/reported-lines.next"
   rm -f "$(shim_stamp_file "$proj")"
 
   # Start at the current end of the log unless asked to replay: arming must not
@@ -518,8 +526,9 @@ prime_cursor() {  # <project> <source> <session-dir>
       ;;
     cmd:*)
       out=$(run_source_cmd "${source#cmd:}") || out=''
+      out=$(clip_window "$out")
       if [ -n "$out" ]; then
-        printf '%s\n' "$out" | tail -n "$CURSOR_KEEP" > "$sdir/cursor"
+        printf '%s\n' "$out" > "$sdir/cursor"
       else
         # The endpoint was unreachable or its buffer was momentarily empty, so the
         # current end of the log is unknown. An empty cursor would mean "nothing seen
@@ -570,17 +579,38 @@ read_file_source() {  # <path> <session-dir>
   return 0
 }
 
+# A cmd: window is bounded only by whatever the command chooses to return, so it is clipped
+# to its newest MAX_BYTES exactly as a file: read is. The clip is on whole lines: the partial
+# line it would otherwise leave at the head differs from the same line in the previous
+# window, which would break the overlap below and re-emit one line forever.
+clip_window() {  # <text> -> the newest whole lines of it, within MAX_BYTES
+  local text=$1 size
+  [ -n "$text" ] || return 0
+  size=$(printf '%s\n' "$text" | wc -c | tr -d ' ')
+  if [ "$size" -le "$MAX_BYTES" ]; then
+    printf '%s\n' "$text"
+    return 0
+  fi
+  printf '%s\n' "$text" | tail -c "$MAX_BYTES" | tail -n +2
+}
+
 # New lines from a cmd source. The command returns a rolling window: both of its ends
 # move forward, so the previous window's TAIL is the new window's HEAD wherever the two
-# still overlap. The cursor is therefore the previous window itself (its last CURSOR_KEEP
-# lines), and the new lines are whatever follows the overlap.
+# still overlap. The cursor is therefore the previous window ITSELF - the whole clipped
+# window, not a tail of it - and the new lines are whatever follows the overlap.
 #
 # The overlap is the LARGEST k for which the previous window's last k lines equal the new
 # window's first k lines. Largest, because a shorter match is always available in a
 # repetitive log and would re-emit lines already consumed; anchored at the head of the new
 # window, because that is where the overlap provably is.
 #
-# This is the whole guarantee that no genuinely new line is ever dropped. A fingerprint
+# The cursor must be the WHOLE previous window. Keeping only its last N lines silently
+# capped the overlap at N, so a source whose window is longer than that - an HTTP /logs
+# endpoint returning the last 1000 entries - could never match (the stored tail sits in the
+# MIDDLE of the new window), resolved to an overlap of 0, and re-emitted the entire window
+# as new on every single poll: a permanent duplicate storm.
+#
+# This is also the whole guarantee that no genuinely new line is ever dropped. A fingerprint
 # of the last few lines cannot give it: in a log with repeated identical lines - the
 # common case, and exactly what `--ignore heartbeat` exists for - the fingerprint matches
 # in several places, and picking the wrong one silently discards everything in between.
@@ -590,17 +620,23 @@ read_file_source() {  # <path> <session-dir>
 # so it always surfaces; only content-identical repeats can be collapsed, and those are
 # indistinguishable by construction.
 #
+# k is found in ONE linear pass, not by trying every k: the overlap is the longest prefix of
+# the new window that is a suffix of the previous one, which is exactly the longest border of
+# "new window + sentinel + previous window" under the KMP prefix function. A quadratic scan
+# would grow with the window, and this runs inside a watcher check that must never block.
+#
 # When k is 0 the window rolled clean past us and all of it counts as new.
 read_cmd_source() {  # <command> <session-dir>
   local cmd=$1 sdir=$2 out
   rm -f "$sdir/cursor.next"
   out=$(run_source_cmd "$cmd") || return 1
+  out=$(clip_window "$out")
   # An empty window says nothing about what was already consumed - an HTTP log endpoint
   # can return an empty array, a rolling buffer can be rotated out. Wiping the cursor
   # here would make the NEXT window read as entirely new and re-fire every anomaly
   # already reported. Keep the cursor we have.
   [ -n "$out" ] || return 0
-  printf '%s\n' "$out" | tail -n "$CURSOR_KEEP" > "$sdir/cursor.next"
+  printf '%s\n' "$out" > "$sdir/cursor.next"
   # Arming could not read the log's end (see prime_cursor), so this first real window is
   # history, not news: adopt it as the baseline and emit nothing.
   if [ -e "$sdir/needs-prime" ]; then
@@ -608,16 +644,24 @@ read_cmd_source() {  # <command> <session-dir>
     return 0
   fi
   printf '%s\n' "$out" | awk -v prevfile="$sdir/cursor" '
-    BEGIN { p = 0; while ((getline l < prevfile) > 0) prev[++p] = l }
+    function same(a, b) { return (sep[a] == 0 && sep[b] == 0 && arr[a] == arr[b]) }
+    BEGIN { p = 0; while ((getline l < prevfile) > 0) prev[++p] = l; close(prevfile) }
     { lines[NR] = $0 }
     END {
-      max = (p < NR ? p : NR)
-      overlap = 0
-      for (k = max; k >= 1; k--) {
-        ok = 1
-        for (j = 1; j <= k; j++) if (prev[p - k + j] != lines[j]) { ok = 0; break }
-        if (ok) { overlap = k; break }
+      n = 0
+      for (i = 1; i <= NR; i++) { arr[++n] = lines[i]; sep[n] = 0 }
+      # The sentinel matches nothing, so no border may run past the new window into the
+      # previous one, which bounds the overlap by both windows lengths for free.
+      sep[++n] = 1
+      for (i = 1; i <= p; i++) { arr[++n] = prev[i]; sep[n] = 0 }
+      pi[1] = 0
+      for (i = 2; i <= n; i++) {
+        k = pi[i - 1]
+        while (k > 0 && !same(i, k + 1)) k = pi[k]
+        if (same(i, k + 1)) k++
+        pi[i] = k
       }
+      overlap = pi[n]
       for (i = overlap + 1; i <= NR; i++) print lines[i]
     }'
   return 0
@@ -639,37 +683,61 @@ any_pid_alive() {  # <pids>
   return 1
 }
 
-hash_stdin() {
-  if command -v md5sum >/dev/null 2>&1; then
-    md5sum | cut -d' ' -f1
-  elif command -v md5 >/dev/null 2>&1; then
-    md5 -q
-  else
-    cksum | cut -d' ' -f1
-  fi
-}
-
-# The identity of a finding: its matched lines as a SET, with digits normalized away so a
+# The identity of a finding is its matched lines, each normalized: digits collapsed, so a
 # timestamp, a counter, or an order id cannot make the same recurring problem look new on
-# every sweep. Two polls that report the same problem hash the same; one new distinct
-# error line changes the set, so it hashes differently and always wakes.
-finding_fingerprint() {  # <matched lines>
-  printf '%s\n' "$1" | sed 's/[0-9][0-9]*/N/g' | sort -u | hash_stdin
+# every sweep, and tabs flattened, so a line can never be confused with the ledger's own
+# field separator.
+normalize_matched() {  # <matched lines> -> the SET of normalized lines
+  printf '%s\n' "$1" | sed 's/[0-9][0-9]*/N/g' | tr '\t' ' ' | sort -u
 }
 
-# 0 when this finding is the same one already reported and its cooldown has not elapsed.
-# Never true for a first occurrence, and never true for a finding whose matched set has
-# changed: the wake is only ever suppressed for a problem firstmate has already seen and
-# acted on (the skill's "dispatch once, then absorb the repeats until it lands"), and only
-# for a bounded window, so an incident that is still burning re-surfaces on its own.
-finding_is_suppressed() {  # <session-dir> <fingerprint>
-  local sdir=$1 fp=$2 seen at age
-  seen=$(cat "$sdir/last-finding" 2>/dev/null || true)
-  [ -n "$seen" ] && [ "$seen" = "$fp" ] || return 1
-  at=$(cat "$sdir/last-finding-at" 2>/dev/null || true)
-  case "$at" in ''|*[!0-9]*) return 1 ;; esac
-  age=$(( $(now_epoch) - at ))
-  [ "$age" -lt "$REPEAT_COOLDOWN" ]
+# The suppression ledger, state/observe-<project>/reported-lines: one "<epoch>\t<normalized
+# line>" record per line firstmate has actually been woken with.
+#
+# The unit of identity is the LINE, not the matched SET. Hashing the whole set and comparing
+# it with the last one cannot absorb a real incident: an error loop whose matched set VARIES
+# between sweeps (a primary error every sweep, a secondary every other sweep) changes the
+# set on every sweep, so every sweep would wake - the exact loop the suppression exists to
+# absorb - and a set that shrinks back to an already-reported subset is not a new problem at
+# all. A per-line ledger has neither hole.
+#
+# 0 when the finding carries at least one line firstmate has NOT been woken with inside the
+# cooldown. A first occurrence is therefore never suppressed, and a new or changed anomaly
+# always wakes; only a problem already reported and still repeating is absorbed, and only for
+# a bounded window, so an incident that is still burning re-surfaces on its own.
+finding_has_unreported_line() {  # <session-dir> <normalized set>
+  local sdir=$1 norm=$2 cutoff
+  cutoff=$(( $(now_epoch) - REPEAT_COOLDOWN ))
+  printf '%s\n' "$norm" | awk -v ledger="$sdir/reported-lines" -v cutoff="$cutoff" '
+    BEGIN {
+      fresh = 0
+      while ((getline rec < ledger) > 0) {
+        at = rec; sub(/\t.*$/, "", at)
+        key = rec; sub(/^[^\t]*\t/, "", key)
+        if (at + 0 > seen[key]) seen[key] = at + 0
+      }
+      close(ledger)
+    }
+    { if (!($0 in seen) || seen[$0] < cutoff) fresh = 1 }
+    END { exit(fresh ? 0 : 1) }'
+}
+
+# Mark every line of a finding as reported NOW - all of them, because all of them ride in the
+# payload firstmate is about to read. Only a REPORTED line is stamped: an absorbed repeat
+# never refreshes the ledger, so the cooldown runs from the last wake and a still-burning
+# incident always re-surfaces on time instead of sliding forever.
+record_reported_lines() {  # <session-dir> <normalized set>
+  local sdir=$1 norm=$2 now
+  now=$(now_epoch)
+  # The lines reported now are prepended and the first record of a line wins, so the ledger
+  # stays newest-first by construction and needs no sort; what falls past LEDGER_KEEP is the
+  # oldest, which is exactly what a bounded ledger should forget.
+  {
+    printf '%s\n' "$norm" | awk -v now="$now" '{ printf "%s\t%s\n", now, $0 }'
+    cat "$sdir/reported-lines" 2>/dev/null || true
+  } | awk '{ key = substr($0, index($0, "\t") + 1); if (!(key in seen)) { seen[key] = 1; print } }' \
+    | head -n "$LEDGER_KEEP" > "$sdir/reported-lines.next"
+  mv "$sdir/reported-lines.next" "$sdir/reported-lines"
 }
 
 # Give back everything a session holds over the fleet once its project's process is gone:
@@ -690,7 +758,7 @@ cmd_poll() {
   proj=$(require_project_name "$proj") || exit 1
   local sdir sfile source anomaly event ignore silence maxlines pids
   local new window filtered anom_lines event_lines matched n_new n_win n_anom n_event
-  local payload rel ts parts summary quiet_for fingerprint n_matched gone=0 unreachable=0
+  local payload rel ts parts summary quiet_for normalized n_matched gone=0 unreachable=0
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -801,17 +869,17 @@ cmd_poll() {
 
   # A project stuck in an error loop matches on every sweep. Reporting it every sweep would
   # cost a full firstmate turn per cadence period, indefinitely, in precisely the situation
-  # where firstmate has already dispatched or escalated. Decided BEFORE the payload is
-  # written, so an absorbed repeat leaves no wake, no evidence file, and no trace. A stop is
-  # never suppressed: it is reported exactly once by its own marker, and it carries the
-  # final window.
+  # where firstmate has already dispatched or escalated. So a finding wakes only when it
+  # carries a line firstmate has not already been woken with inside the cooldown. Decided
+  # BEFORE the payload is written, so an absorbed repeat leaves no wake, no evidence file,
+  # and no trace. A stop is never suppressed: it is reported exactly once by its own marker,
+  # and it carries the final window.
   if [ "$gone" -eq 0 ] && [ -n "$matched" ]; then
-    fingerprint=$(finding_fingerprint "$matched")
-    if finding_is_suppressed "$sdir" "$fingerprint"; then
+    normalized=$(normalize_matched "$matched")
+    if ! finding_has_unreported_line "$sdir" "$normalized"; then
       exit 0
     fi
-    printf '%s\n' "$fingerprint" > "$sdir/last-finding"
-    now_epoch > "$sdir/last-finding-at"
+    record_reported_lines "$sdir" "$normalized"
   fi
 
   payload=''

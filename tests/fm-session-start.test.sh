@@ -740,6 +740,38 @@ EOF
   pass "session start rejects Pi loaded markers from previous sessions"
 }
 
+# An armed observation session is work needing a live watcher; a RELEASED one is not. Once
+# the observed process died, bin/fm-observe.sh gave back the poll shim and the fleet's fast
+# check cadence and kept only the record for a re-arm. Reporting that record as armed work
+# told firstmate to hold a watcher forever for a session that can never fire again - and told
+# it the fast cadence was still costing the fleet when the knob was already gone.
+test_observe_released_session_is_reported_but_needs_no_watcher() {
+  local rec root home fakebin out
+  rec=$(new_world observe-released)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+
+  mkdir -p "$home/state/observe-app/pending"
+  printf 'project=app\nsource=file:%s/app.log\ncadence=30\narmed=1\n' "$home" > "$home/state/observe-app/session"
+  : > "$home/state/observe-app/released"
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  # The record is still surfaced - it is what the captain re-arms from.
+  assert_contains "$out" "released" "the digest dropped the released session's record"
+  assert_contains "$out" "re-arm it with /observe" "the digest did not say a released session can be re-armed"
+  # ...but it is not a reason to hold a watcher, in the emitted block or the closing step.
+  assert_contains "$out" "- Observation: no project observed." \
+    "the emitted supervision block counted a released session as armed work"
+  assert_not_contains "$out" "observed project(s) are still armed" \
+    "the closing next step demanded a live watcher for a session that already released itself"
+
+  pass "session start reports a released observation session without demanding a watcher for it"
+}
+
 test_context_digest_absent_empty_present
 test_lock_refusal_read_only_path
 test_output_ordering_diagnostics_lead
@@ -757,3 +789,4 @@ test_pi_diagnostic_rejects_stale_loaded_marker
 test_pi_diagnostic_accepts_prelock_loaded_marker
 test_pi_diagnostic_rejects_missing_turnend_guard_marker
 test_pi_diagnostic_rejects_previous_session_loaded_marker
+test_observe_released_session_is_reported_but_needs_no_watcher

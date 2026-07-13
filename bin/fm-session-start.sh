@@ -239,7 +239,7 @@ fi
   --read-only "$READ_ONLY" \
   --afk "$AFK_PRESENT" \
   --x-mode "$X_MODE_PRESENT" \
-  --observe "$OBSERVE_SESSIONS"
+  --observe "$OBSERVE_LIVE"
 
 # --- 4. context digest -----------------------------------------------------
 section "CONTEXT"
@@ -345,9 +345,13 @@ This script never starts supervision itself.
 
 EOF
 fi
-if [ "$OBSERVE_SESSIONS" -gt 0 ] && [ "$READ_ONLY" -eq 0 ]; then
+# Only a LIVE session is a reason to hold a watcher. A released one (its project's process
+# died, so it gave its shim and its share of the fleet cadence back) has nothing left to
+# fire, and demanding a watcher for it would re-impose the very obligation the self-release
+# exists to drop.
+if [ "$OBSERVE_LIVE" -gt 0 ] && [ "$READ_ONLY" -eq 0 ]; then
   cat <<EOF
-$OBSERVE_SESSIONS observed project(s) are still armed, which is work needing a live
+$OBSERVE_LIVE observed project(s) are still armed, which is work needing a live
 watcher even with an empty fleet - resume supervision as the block above says, or
 observation stops firing while its faster cadence keeps costing the whole fleet.
 

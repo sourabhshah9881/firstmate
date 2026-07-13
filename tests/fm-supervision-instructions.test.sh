@@ -107,6 +107,39 @@ test_pi_snippet_uses_effective_extension_path() {
   pass "pi supervision snippet renders the effective extension path"
 }
 
+# A released observation session (its observed process died, so bin/fm-observe.sh gave the
+# poll shim and the fleet cadence back) is NOT work needing a live watcher. The discovery
+# fallback counted every session file, released ones included - and it ran whenever --observe
+# was 0, so a caller that had already counted correctly and passed 0 had its answer silently
+# overridden back to 1. Firstmate was then told to hold a watcher forever for a session that
+# can never fire again: exactly the obligation the self-release exists to drop.
+test_released_observation_session_is_not_supervised_work() {
+  local home out
+  home="$TMP_ROOT/observe-released"
+  mkdir -p "$home/state/observe-app" "$home/config"
+  printf 'project=app\nsource=file:/tmp/app.log\ncadence=30\narmed=1\n' > "$home/state/observe-app/session"
+  : > "$home/state/observe-app/released"
+
+  out=$(FM_HOME="$home" "$RENDER" --harness claude)
+  assert_contains "$out" "- Observation: no project observed." \
+    "discovery fallback counted a released session as an armed one"
+  assert_not_contains "$out" "project(s) armed" \
+    "a released session must never be reported as work needing a live watcher"
+
+  # A caller-supplied 0 is an answer, not a gap: it must never trigger the rescan.
+  mkdir -p "$home/state/observe-live"
+  printf 'project=live\nsource=file:/tmp/live.log\ncadence=30\narmed=1\n' > "$home/state/observe-live/session"
+  out=$(FM_HOME="$home" "$RENDER" --harness claude --observe 0)
+  assert_contains "$out" "- Observation: no project observed." \
+    "an explicit --observe 0 was overridden by the discovery fallback"
+
+  # ...and with no flag, the live session (and only it) is still discovered.
+  out=$(FM_HOME="$home" "$RENDER" --harness claude)
+  assert_contains "$out" "- Observation: 1 project(s) armed" \
+    "the discovery fallback must still count a live session alongside a released one"
+  pass "renderer counts only live observation sessions, and honours a caller-supplied count of 0"
+}
+
 test_selected_harness_block_only
 test_unknown_fallback
 test_conditional_stanzas
@@ -114,3 +147,4 @@ test_repair_lines
 test_grok_is_background_notify
 test_grok_command_sources_effective_config
 test_pi_snippet_uses_effective_extension_path
+test_released_observation_session_is_not_supervised_work
