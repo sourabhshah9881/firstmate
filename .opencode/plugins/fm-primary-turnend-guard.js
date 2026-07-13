@@ -21,6 +21,9 @@ function runProcess(command, args, input = "") {
     });
     child.on("error", () => resolve({ code: 0, stdout: "", stderr: "" }));
     child.on("close", (code) => resolve({ code: code ?? 0, stdout, stderr }));
+    // A guard that exits without draining stdin makes this write EPIPE; an
+    // unhandled stream error would take the whole OpenCode host down.
+    child.stdin.on("error", () => {});
     child.stdin.end(input);
   });
 }
