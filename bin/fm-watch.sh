@@ -651,18 +651,37 @@ while :; do
   # keeps producing signals - the slow poll (e.g. merge detection) would then
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
+  #
+  # The sweep runs EVERY due check and enqueues EVERY one that fired, then wakes
+  # once at the end; it must never exit at the first check that prints. Exiting
+  # there starves every check sorting behind a check that fires on every cycle -
+  # harmless while all checks were rare-firing (a merge poll prints once, on merge),
+  # but an observed project in a live incident (state/observe-<project>.check.sh)
+  # prints every sweep and sorts ahead of x-watch.check.sh and of most task ids, so
+  # it would starve the merge poll of the very PR dispatched to fix that incident.
+  # A silent check already costs a full sweep, so fairness here is free: it needs no
+  # rotation cursor and cannot be lost across a watcher restart. Enqueue still
+  # precedes both the .last-check advance and the wake, so a watcher killed mid-sweep
+  # loses no fired check.
   if [ "$(age_of "$STATE/.last-check")" -ge "$(check_interval)" ]; then
+    check_reason=""
+    check_fired=0
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
       out=$(run_check "$c")
-      if [ -n "$out" ]; then
-        reason="check: $c: $out"
-        fm_wake_append check "$c" "$reason" || exit 1
-        touch "$STATE/.last-check"
-        wake "$reason"
-      fi
+      [ -n "$out" ] || continue
+      reason="check: $c: $out"
+      fm_wake_append check "$c" "$reason" || exit 1
+      check_fired=$((check_fired + 1))
+      [ -n "$check_reason" ] || check_reason=$reason
     done
     touch "$STATE/.last-check"
+    if [ "$check_fired" -gt 0 ]; then
+      # The queue is the lossless record of all of them (drain it first, as ever);
+      # the printed reason stays one wake, naming the rest by count.
+      [ "$check_fired" -gt 1 ] && check_reason="$check_reason (+$((check_fired - 1)) more check(s) queued)"
+      wake "$check_reason"
+    fi
   fi
 
   # On the first changed signal, linger one grace period and re-scan before

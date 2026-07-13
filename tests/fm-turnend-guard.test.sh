@@ -306,6 +306,38 @@ test_hook_x_mode_reason_sources_cadence() {
   pass "fm-turnend-guard: X-mode repair reason sources the cadence config"
 }
 
+# An armed observation session (bin/fm-observe.sh) writes no state/<id>.meta, but its log
+# sample runs ONLY from the watcher's check sweep. A turn that ends with no watcher while a
+# project is observed ends just as blind as one with a crewmate in flight - and worse, its
+# leftover config/observe.env would keep speeding every check in the fleet up for
+# observation that is no longer happening.
+test_hook_blocks_when_only_an_observation_session_is_armed() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/hook-observe")
+  mkdir -p "$dir/state/observe-app"
+  printf 'project=app\nsource=file:/tmp/app.log\n' > "$dir/state/observe-app/session"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 2 "$status" "hook must block with an armed observation session and no live watcher"
+  assert_contains "$out" "observed project(s) armed" "block banner must name observation as the work at risk"
+  assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
+  pass "fm-turnend-guard: blocks a blind turn end while a project is observed, with no task in flight"
+}
+
+test_predicate_counts_an_armed_observation_session() {
+  local state="$TMP_ROOT/pred-observe/state"
+  mkdir -p "$state/observe-app"
+  printf 'project=app\n' > "$state/observe-app/session"
+  fm_supervision_unhealthy "$state" 300 || fail "predicate did not fire: observed project, no beacon"
+  [ "$FM_SUP_IN_FLIGHT" -eq 0 ] || fail "an observation session is not a task, got $FM_SUP_IN_FLIGHT in flight"
+  [ "$FM_SUP_OBSERVING" -eq 1 ] || fail "expected 1 armed observation session, got $FM_SUP_OBSERVING"
+  [ "$FM_SUP_SUPERVISED" -eq 1 ] || fail "an armed session must count as supervised work, got $FM_SUP_SUPERVISED"
+  touch "$state/.last-watcher-beat"
+  if fm_supervision_unhealthy "$state" 300; then
+    fail "predicate fired for an observed project despite a fresh beacon"
+  fi
+  pass "fm_supervision_unhealthy: an armed observation session needs a live watcher exactly like an in-flight task"
+}
+
 test_hook_ignores_repo_state_when_fm_home_set() {
   local dir home out status
   dir=$(make_primary_dir "$TMP_ROOT/hook-fm-home-ignore-root")
@@ -897,6 +929,8 @@ test_hook_blocks_with_live_lock_and_stale_beacon
 test_hook_blocks_when_unhealthy_in_primary
 test_hook_blocks_from_fm_home_state
 test_hook_x_mode_reason_sources_cadence
+test_hook_blocks_when_only_an_observation_session_is_armed
+test_predicate_counts_an_armed_observation_session
 test_hook_ignores_repo_state_when_fm_home_set
 test_hook_uses_state_override
 test_hook_loop_guard_allows_retry

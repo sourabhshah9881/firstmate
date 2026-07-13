@@ -70,7 +70,8 @@ bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>
 Arming starts at the current end of the log, so it does not wake you with the project's entire history.
 Tell the captain what is now being watched and what you will be watching for, in their language.
 
-An armed session is a reason to keep the watcher armed **even with an empty fleet** - exactly like X mode.
+An armed session is supervised work, **even with an empty fleet**.
+It is counted as such by the guards and by the session-start digest, so a firstmate restart reports the armed session and the watcher gets re-armed rather than leaving observation silently dead.
 If no watcher is live, resume the session-start supervision protocol, or observation will never fire.
 
 ### What "real time" actually costs

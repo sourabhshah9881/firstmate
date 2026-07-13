@@ -60,15 +60,18 @@ if [ -n "$tangle_branch" ]; then
   } >&2
 fi
 
-# Compute in-flight count and watcher-beacon freshness via the shared
-# grace-based predicate (bin/fm-supervision-lib.sh). Only act with tasks in
-# flight; count them so the banner can say how much is riding on an absent
-# watcher.
+# Compute supervised-work count and watcher-beacon freshness via the shared
+# grace-based predicate (bin/fm-supervision-lib.sh). Only act when there is work
+# a watcher must cover - an in-flight task OR an armed observation session, whose
+# poll shim runs only from the watcher's check sweep - and count both so the
+# banner can say how much is riding on an absent watcher.
 fm_supervision_status "$STATE" "$GRACE"
 in_flight=$FM_SUP_IN_FLIGHT
+observing=$FM_SUP_OBSERVING
+supervised=$FM_SUP_SUPERVISED
 watcher_fresh=$FM_SUP_WATCHER_FRESH
 beacon_desc=$FM_SUP_BEACON_DESC
-[ "$in_flight" -eq 0 ] && exit 0
+[ "$supervised" -eq 0 ] && exit 0
 
 [ -s "$FM_WAKE_QUEUE" ] && queue_pending=true
 
@@ -85,6 +88,7 @@ if [ "$watcher_fresh" = false ]; then
     --read-only "$READ_ONLY" \
     --afk "$afk" \
     --x-mode "$x_mode" \
+    --observe "$observing" \
     --queue-pending "$queue_arg" \
     --repair-line 2>/dev/null || printf '%s\n' 'Resume supervision according to the session-start operating block.')
   rule='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
@@ -92,6 +96,9 @@ if [ "$watcher_fresh" = false ]; then
     printf '●%s\n' "$rule"
     printf '●  WATCHER DOWN - SUPERVISION IS OFF\n'
     printf '●  %s task(s) in flight, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$in_flight" "$beacon_desc" "$GRACE"
+    if [ "$observing" -gt 0 ]; then
+      printf '●  %s observed project(s) armed: their log sample only runs from the watcher, so observation is dead until it is back.\n' "$observing"
+    fi
     if [ "$READ_ONLY" -eq 1 ]; then
       printf '●  This read-only session should report the lapse, not repair it.\n'
     else

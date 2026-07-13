@@ -38,6 +38,13 @@
 #            (t) --ignore'd traffic proves liveness, so it cannot trip a false silence wake
 #   cadence  (u) arm writes the watcher cadence knob, stop RESTORES the fleet default
 #                (an observation session must not leave every check permanently sped up)
+#            (w) stop RECONCILES the knob even when the session dir is already gone, so a
+#                stale knob can never strand the whole fleet on the fast cadence
+#   arm      (v) --from-start clears a stale needs-prime marker, so an explicitly requested
+#                replay is never swallowed as a baseline
+#   supervision
+#            (x) an armed session is supervised work: the guards and the session-start
+#                digest count it, so it survives a restart instead of dying silently
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -419,3 +426,82 @@ observe arm app --source "file:$LOG" --cadence 20 >/dev/null
 observe stop app >/dev/null
 [ "$(watch_interval)" = "300" ] || fail "(u) fm-watch.sh must return to the default cadence once disarmed, got '$(watch_interval)'"
 pass "cadence: the watcher sweeps at the armed cadence and returns to the fleet default on stop"
+
+# --- (v) --from-start must clear a stale needs-prime marker -------------------
+#
+# prime_cursor leaves needs-prime behind when a cmd: source was unreachable at arm. It is
+# the one marker a re-arm can inherit, and a stale one makes read_cmd_source swallow the
+# next real window as a baseline - silently eating the very replay --from-start exists for.
+new_home fromstart
+WINDOW="$HOME_DIR/window.txt"
+GATE="$HOME_DIR/up"
+printf 'INFO history 1\nERROR the failure to replay\n' > "$WINDOW"
+SRC="cmd:if [ -e $GATE ]; then cat $WINDOW; else exit 7; fi"
+
+observe arm app --source "$SRC" >/dev/null
+assert_present "$HOME_DIR/state/observe-app/needs-prime" \
+  "(v) a cmd: source unreachable at arm must defer priming"
+
+: > "$GATE"
+observe arm app --source "$SRC" --from-start >/dev/null
+assert_absent "$HOME_DIR/state/observe-app/needs-prime" \
+  "(v) --from-start must clear an inherited needs-prime marker"
+
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(v) --from-start must replay the existing window, not baseline it: got '$out'"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "the failure to replay" "$HOME_DIR/$payload" \
+  "(v) the replayed window must carry the history the captain asked to see"
+pass "arm: --from-start replays the log instead of inheriting a stale baseline marker"
+
+# --- (w) stop must reconcile a stranded cadence knob --------------------------
+#
+# The knob lives in config/ (durable); the session it is derived from lives in state/
+# (volatile). A session dir removed outside stop would otherwise keep the WHOLE fleet -
+# merge polls included - on the fast cadence with no supported command to release it.
+new_home stranded
+CADENCE_ENV="$HOME_DIR/config/observe.env"
+observe arm app --source "file:$LOG" >/dev/null
+assert_present "$CADENCE_ENV" "(w) arm must write the cadence knob"
+
+rm -rf "$HOME_DIR/state/observe-app" "$HOME_DIR/state/observe-app.check.sh"
+observe stop app >/dev/null 2>&1 && fail "(w) stop must still report that no session is armed for the project"
+assert_absent "$CADENCE_ENV" \
+  "(w) stop must release a cadence knob stranded by a session dir that vanished outside stop"
+pass "stop: reconciles the fleet cadence even when the session state is already gone"
+
+# --- (x) an armed session is supervised work ---------------------------------
+#
+# An armed session writes no state/<id>.meta. If the guards counted only metas, then after
+# a restart with an empty fleet the session would be invisible: the watcher would never be
+# re-armed, observation would silently stop firing, and config/observe.env would keep every
+# check in the fleet sped up for observation that is no longer happening.
+new_home supervised
+sup_status() {  # -> "<in-flight> <observing> <supervised>"
+  bash -c '. "$1"; fm_supervision_status "$2" 300; printf "%s %s %s\n" "$FM_SUP_IN_FLIGHT" "$FM_SUP_OBSERVING" "$FM_SUP_SUPERVISED"' \
+    _ "$ROOT/bin/fm-supervision-lib.sh" "$HOME_DIR/state"
+}
+[ "$(sup_status)" = "0 0 0" ] || fail "(x) an empty home must have no supervised work, got '$(sup_status)'"
+
+observe arm app --source "file:$LOG" >/dev/null
+[ "$(sup_status)" = "0 1 1" ] || fail "(x) an armed session must count as supervised work, got '$(sup_status)'"
+
+# The pull guard must now alarm on a dead watcher even with an empty fleet: the observed
+# project's log sample only ever runs from the watcher's check sweep.
+guard_out=$(FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" "$ROOT/bin/fm-guard.sh" 2>&1)
+assert_contains "$guard_out" "WATCHER DOWN" \
+  "(x) the guard must alarm on a missing watcher while a project is observed, even with no tasks in flight"
+assert_contains "$guard_out" "observed project(s) armed" \
+  "(x) the guard banner must say observation is what is riding on the absent watcher"
+
+# ...and the emitted supervision block must name the armed session, the way it names X mode.
+block=$(FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" "$ROOT/bin/fm-supervision-instructions.sh" --harness claude 2>/dev/null)
+assert_contains "$block" "Observation: 1 project(s) armed" \
+  "(x) the supervision block must report the armed observation session"
+
+observe stop app >/dev/null
+[ "$(sup_status)" = "0 0 0" ] || fail "(x) stopping the session must end its supervision claim, got '$(sup_status)'"
+guard_out=$(FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" "$ROOT/bin/fm-guard.sh" 2>&1)
+assert_not_contains "$guard_out" "WATCHER DOWN" \
+  "(x) a home with nothing armed and nothing in flight must not demand a watcher"
+pass "supervision: an armed session is work that requires a live watcher, and stopping it releases that claim"

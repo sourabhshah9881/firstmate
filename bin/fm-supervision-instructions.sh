@@ -8,18 +8,20 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$REPO_ROOT}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DOC_DIR="$REPO_ROOT/docs/supervision-protocols"
 
 HARNESS=
 READ_ONLY=0
 AFK=0
 X_MODE=0
+OBSERVE=0
 REPAIR_LINE=0
 QUEUE_PENDING=0
 
 usage() {
   cat <<'EOF'
-Usage: fm-supervision-instructions.sh [--harness <name>] [--read-only 0|1] [--afk 0|1] [--x-mode 0|1] [--repair-line] [--queue-pending 0|1]
+Usage: fm-supervision-instructions.sh [--harness <name>] [--read-only 0|1] [--afk 0|1] [--x-mode 0|1] [--observe <count>] [--repair-line] [--queue-pending 0|1]
 
 Print the current primary harness's supervision operating instructions.
 With --repair-line, print one concise repair instruction for guard and hook messages.
@@ -53,6 +55,14 @@ while [ "$#" -gt 0 ]; do
     --x-mode)
       [ "$#" -gt 1 ] || { echo "error: --x-mode requires 0 or 1" >&2; exit 2; }
       X_MODE=$(bool_value "$2")
+      shift 2
+      ;;
+    --observe)
+      [ "$#" -gt 1 ] || { echo "error: --observe requires a session count" >&2; exit 2; }
+      case "$2" in
+        ''|*[!0-9]*) echo "error: --observe requires a whole number of armed sessions" >&2; exit 2 ;;
+      esac
+      OBSERVE=$2
       shift 2
       ;;
     --queue-pending)
@@ -101,6 +111,17 @@ x_mode_env_sh=$(shell_quote "$x_mode_env")
 
 if [ "$X_MODE" -eq 0 ] && [ -f "$x_mode_env" ]; then
   X_MODE=1
+fi
+
+# Armed observation sessions are discovered from state/ when the caller did not
+# count them, so an emitted block is right even for a caller that predates the
+# flag. An armed session needs a live watcher exactly like an in-flight task: its
+# log sample only ever runs from the watcher's check sweep.
+if [ "$OBSERVE" -eq 0 ]; then
+  for observe_session in "$STATE"/observe-*/session; do
+    [ -f "$observe_session" ] || continue
+    OBSERVE=$((OBSERVE + 1))
+  done
 fi
 
 render_snippet() {
@@ -178,6 +199,11 @@ if [ "$X_MODE" -eq 1 ]; then
   printf '%s%s%s\n' '- X mode: active; source ' "$x_mode_env" ' before launching any watcher process so the 30s cadence is inherited.'
 else
   printf '%s\n' '- X mode: inactive; use the default watcher cadence.'
+fi
+if [ "$OBSERVE" -gt 0 ]; then
+  printf '%s%s%s\n' '- Observation: ' "$OBSERVE" ' project(s) armed; that is work needing a live watcher even with an empty fleet, because the log sample runs only from the watcher check sweep. Load /observe to handle an "observe <project>:" wake, and stop a session the captain is done watching so its faster fleet-wide cadence is released.'
+else
+  printf '%s\n' '- Observation: no project observed.'
 fi
 printf '%s\n' '- After every handled wake, resume this emitted harness protocol instead of following a hardcoded background-arm recipe.'
 printf '\n'

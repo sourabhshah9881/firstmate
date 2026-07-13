@@ -205,6 +205,15 @@ AFK_PRESENT=0
 [ -e "$STATE/.afk" ] && AFK_PRESENT=1
 X_MODE_PRESENT=0
 [ -f "$CONFIG/x-mode.env" ] && X_MODE_PRESENT=1
+# An armed observation session has no state/<id>.meta, so without this count it
+# would be invisible to recovery: the watcher would never be re-armed, the log
+# sample would silently stop firing, and config/observe.env would keep speeding
+# every check in the fleet up for observation that is no longer happening.
+OBSERVE_SESSIONS=0
+for observe_session in "$STATE"/observe-*/session; do
+  [ -f "$observe_session" ] || continue
+  OBSERVE_SESSIONS=$((OBSERVE_SESSIONS + 1))
+done
 
 if [ "$PRIMARY_HARNESS" = pi ]; then
   PI_EXT="$FM_ROOT/.pi/extensions/fm-primary-pi-watch.ts"
@@ -223,7 +232,8 @@ fi
   --harness "$PRIMARY_HARNESS" \
   --read-only "$READ_ONLY" \
   --afk "$AFK_PRESENT" \
-  --x-mode "$X_MODE_PRESENT"
+  --x-mode "$X_MODE_PRESENT" \
+  --observe "$OBSERVE_SESSIONS"
 
 # --- 4. context digest -----------------------------------------------------
 section "CONTEXT"
@@ -279,6 +289,14 @@ for status in "$STATE"/*.status; do
 done
 [ "$ORPHAN_STATUS_FOUND" -eq 1 ] || printf '(none)\n'
 
+subsection "Observed projects (state/observe-*/session)"
+if [ "$OBSERVE_SESSIONS" -gt 0 ]; then
+  "$SCRIPT_DIR/fm-observe.sh" status 2>/dev/null || printf '(session state present but unreadable)\n'
+  printf 'These sessions are supervised work: their log sample runs only from the watcher check sweep, so keep the watcher armed even with an empty fleet, and load /observe on an "observe <project>:" wake.\n'
+else
+  printf '(none)\n'
+fi
+
 subsection "AFK"
 if [ -e "$STATE/.afk" ]; then
   printf 'present - away-mode supervision is active; the daemon owns the watcher.\n'
@@ -313,6 +331,14 @@ else
 cat <<EOF
 Follow the supervision operating instructions block above for harness '$PRIMARY_HARNESS'.
 This script never starts supervision itself.
+
+EOF
+fi
+if [ "$OBSERVE_SESSIONS" -gt 0 ] && [ "$READ_ONLY" -eq 0 ]; then
+  cat <<EOF
+$OBSERVE_SESSIONS observed project(s) are still armed, which is work needing a live
+watcher even with an empty fleet - resume supervision as the block above says, or
+observation stops firing while its faster cadence keeps costing the whole fleet.
 
 EOF
 fi

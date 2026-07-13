@@ -648,7 +648,7 @@ The skill owns the full procedure: discovery, recording the project's declared c
 Inline facts that must survive without a loaded skill:
 
 - Observing never writes to the observed project and never starts, stops, or restarts its process: a fix from an observation finding ships through a crewmate on the normal ship path, and anything destructive, irreversible, or captain-owned escalates instead.
-- Observation rides the per-task check contract and never runs a foreground follow such as `tail -f`, so it can never block supervision; an armed session is a reason to keep the watcher armed even with no fleet work, exactly like X mode.
+- Observation rides the per-task check contract and never runs a foreground follow such as `tail -f`, so it can never block supervision; an armed session counts as supervised work in the guards and the session-start digest, so keep the watcher armed for it even with no fleet work.
 - An armed session speeds the watcher's fleet-wide check cadence up through `config/observe.env` for as long as it is armed, so stop a session the captain is done watching rather than leaving every check in the fleet sped up.
 
 ### Stuck-crewmate recovery

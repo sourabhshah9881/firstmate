@@ -18,7 +18,11 @@
 # firstmate" and SILENCE as "keep sleeping". `poll` prints exactly ONE line, and only
 # when something is worth a firstmate turn, so observation costs zero tokens while the
 # project behaves. An armed session is a reason to keep the watcher armed even with an
-# empty fleet, exactly like X mode.
+# empty fleet, and that is enforced rather than merely documented: fm_supervision_status
+# (bin/fm-supervision-lib.sh) counts state/observe-*/session as supervised work, so
+# fm-guard.sh, fm-turnend-guard.sh, and the fm-session-start.sh digest all treat an armed
+# session like an in-flight task and a restart re-arms the watcher instead of silently
+# dropping observation while config/observe.env keeps speeding the fleet up.
 #
 # CADENCE: the watcher only CALLS a *.check.sh every FM_CHECK_INTERVAL seconds (default
 # 300), so a per-check cadence faster than the watcher's own sweep is impossible - the
@@ -358,12 +362,17 @@ cmd_arm() {
   } > "$sfile"
 
   now_epoch > "$sdir/last-activity"
-  rm -f "$sdir/reported-gone" "$sdir/reported-silence" "$sdir/reported-unreachable"
+  # Every per-session marker is cleared here, needs-prime included: it is the only
+  # marker a re-arm can INHERIT from a previous session (prime_cursor leaves it when
+  # a cmd: source was unreachable at arm), and a stale one makes the next real window
+  # be swallowed as a baseline - which would silently eat the very replay --from-start
+  # exists to give.
+  rm -f "$sdir/reported-gone" "$sdir/reported-silence" "$sdir/reported-unreachable" "$sdir/needs-prime"
 
   # Start at the current end of the log unless asked to replay: arming must not
   # wake firstmate with a project's entire backlog of history.
   if [ -n "$from_start" ]; then
-    rm -f "$sdir/cursor"
+    rm -f "$sdir/cursor" "$sdir/cursor.next"
   else
     prime_cursor "$proj" "$source" "$sdir"
   fi
@@ -739,7 +748,17 @@ cmd_stop() {
   [ -n "$proj" ] || die "stop needs a project name"
   sdir=$(session_dir "$proj")
   shim=$(shim_file "$proj")
-  [ -e "$sdir" ] || [ -e "$shim" ] || die "no observation session armed for $proj"
+  # The cadence knob lives in config/ (durable) while the session it is derived from
+  # lives in state/ (volatile runtime signals). A session dir that disappeared without
+  # going through stop would therefore strand the whole fleet - merge polls included -
+  # on the fast cadence with no supported command to release it: stop refused before it
+  # ever reached the knob, and status reports no sessions. So reconcile the knob to what
+  # is ACTUALLY armed before refusing; the refusal itself still stands, because the
+  # session the captain named is not there.
+  if [ ! -e "$sdir" ] && [ ! -e "$shim" ]; then
+    write_cadence_knob
+    die "no observation session armed for $proj (watcher cadence reconciled to the sessions still armed)"
+  fi
   rm -f "$shim"
   rm -rf "$sdir"
   # Recomputed from what is still armed, so the fast cadence is bounded to the life of the
