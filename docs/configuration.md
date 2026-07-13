@@ -310,6 +310,15 @@ In dry-run, `fm-x-dismiss.sh` records `{request_id, endpoint:"dismiss"}` to the 
 The live answer and follow-up bodies intentionally stay the same shape, including optional `image`; the relay distinguishes them by endpoint, and dismiss stays `{request_id}`.
 These paths need `jq` to build the JSON payload, but they run before token and network checks, so they need neither `FMX_PAIRING_TOKEN` nor `curl`.
 
+## Observation sessions (config/observe.env)
+
+`config/observe.env` (local, gitignored) is generated, not hand-written: the `/observe` skill's `bin/fm-observe.sh arm` records the armed session's `--cadence` (default 30 seconds) there, and `stop` - or the self-release that fires once the observed process is confirmed gone - removes it again.
+It is the same cadence-knob shape X mode uses for `config/x-mode.env`, but `bin/fm-watch.sh` re-reads it every cycle, so arming and releasing a session change the sweep cadence without a watcher restart.
+The watcher sweeps at the fastest cadence any knob asks for, and it never reads, writes, or removes X mode's file.
+A faster sweep is not a faster fleet: each check runs no more often than the `# fm-check-interval: <seconds>` minimum it declares, so an observation session speeds up only its own poll and leaves every merge poll on the base `FM_CHECK_INTERVAL` cadence.
+An armed session is supervised work even with an empty fleet - `fm_supervision_status` in `bin/fm-supervision-lib.sh` counts it - so the guards, the turn-end guard, and the session-start digest all require a live watcher for it.
+`bin/fm-watch.sh`'s header owns the check contract, and `bin/fm-observe.sh`'s header owns the session mechanics.
+
 ## Environment variables
 
 Runtime tuning via environment variables (defaults shown):
@@ -344,6 +353,11 @@ FM_HEARTBEAT=600        # base seconds between heartbeat scans; no-change heartb
 FM_HEARTBEAT_MAX=7200   # heartbeat backoff cap
 FM_CHECK_INTERVAL=300   # base seconds between slow checks (merge polls, the X-mode poll shim, or an armed observation poll), and the interval a check that declares none runs at; an armed observation session speeds the SWEEP up fleet-wide through config/observe.env until it is stopped, and the fastest cadence wins, but a check declaring "# fm-check-interval: <secs>" still runs no more often than that (bin/fm-watch.sh's header owns the check contract)
 FM_CHECK_TIMEOUT=30     # seconds allowed per slow check script
+FM_OBSERVE_SOURCE_TIMEOUT=10    # seconds allowed for an observation session's cmd: source, so a misconfigured source cannot strangle the watcher
+FM_OBSERVE_MAX_BYTES=262144     # newest bytes of a sampled log window kept, so one burst cannot blow up a payload
+FM_OBSERVE_PENDING_KEEP=20      # per-session finding payloads kept under state/observe-<project>/pending/; the oldest are pruned
+FM_OBSERVE_REPEAT_COOLDOWN=900  # seconds an already-reported observation finding stays absorbed before it may wake firstmate again
+FM_OBSERVE_LEDGER_LINES=1000    # normalized matched lines kept in a session's repeat-suppression ledger; the newest survive
 FM_CODEX_WATCH_CHECKPOINT=180   # seconds per foreground watcher checkpoint in Codex primary supervision
 FM_CREW_STATE_NM_TIMEOUT=10   # seconds allowed per no-mistakes query inside fm-crew-state.sh
 FM_CREW_STATE_RUNS_LIMIT=200  # recent no-mistakes runs rows scanned when cross-branch attribution falls back from axi status

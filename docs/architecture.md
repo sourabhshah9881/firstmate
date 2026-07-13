@@ -58,7 +58,7 @@ A pull-based guard (`bin/fm-guard.sh`) warns through supervision tool output if 
 Work needing supervision is in-flight tasks plus armed observation sessions: `fm_supervision_status` in `bin/fm-supervision-lib.sh` counts both, so an observed project with an empty fleet still requires a live watcher in the guards, the turn-end guard, and the session-start digest.
 The drain script calls that guard after emptying the queue, which avoids repeating the queued-wakes warning for records it just consumed while still warning on stale watcher liveness.
 It leads with prominent bordered banners for the tangle and no-watcher cases so they cannot be skimmed past.
-On every verified primary harness, tracked hook integration gives the primary session a push-based backstop: when work is in flight and no identity-matched watcher lock with a fresh beacon is live, direct Stop hooks block and passive turn-end hooks force one bounded follow-up.
+On every verified primary harness, tracked hook integration gives the primary session a push-based backstop: when supervised work exists and no identity-matched watcher lock with a fresh beacon is live, direct Stop hooks block and passive turn-end hooks force one bounded follow-up.
 The guard covers the main primary and genuinely marked secondmate homes, exempts child crewmate/scout worktrees, is loop-safe per harness, and is documented in [turnend-guard.md](turnend-guard.md).
 
 A presence-gated sub-supervisor (`bin/fm-supervise-daemon.sh`) extends this for walk-away supervision: the `/afk` skill starts it through the tracked foreground helper `bin/fm-afk-start.sh`, after which the watcher reverts to daemon-managed one-shot mode and the daemon self-handles routine wakes in bash.
@@ -122,6 +122,20 @@ The helper's header owns the exact signal detection, relocated-home limitation, 
 ## Two task shapes
 
 Ship tasks change projects and ship by project mode (`no-mistakes`, `direct-PR`, or `local-only`); scout tasks investigate, plan, reproduce bugs, or audit, then leave a report at `data/<id>/report.md` and never push.
+
+## Observing a running project
+
+The `/observe` skill watches a project that is running right now, and work can originate from what it sees.
+`bin/fm-observe.sh list` discovers running projects generically - a live process whose working directory is under `projects/<name>`, plus any port it listens on - and `arm` starts sampling a log source (a file, or the bounded stdout of a command such as an HTTP log endpoint).
+Before arming, firstmate reads the project's own code and records the constraints it declares about itself in `data/observe-<project>/constraints.md`, which is what makes this discrepancy detection rather than a log tail: a strategy opening a third position is a finding precisely because its own code declares a maximum of two.
+
+Observation cannot block supervision, so it never follows a log in the foreground.
+It rides the watcher's check contract instead: the generated `state/observe-<project>.check.sh` prints one line only when firstmate should wake, so a well-behaved project costs zero tokens, and an armed session is supervised work that keeps a live watcher required even with an empty fleet.
+A recurring finding wakes once and is then absorbed until it changes or its cooldown elapses, so a project stuck in an error loop cannot burn a firstmate turn every cadence period, while a genuinely different line always wakes.
+
+Findings resolve one of three ways, and the skill owns that rule: a clearly-wrong, bounded, legible problem auto-dispatches an ordinary ship crewmate (with the observed lines pasted into the brief and a regression test required); a product, strategy, destructive, or ambiguous call escalates to the captain; noise is absorbed and the session's patterns are tightened.
+Prime directive #1 holds throughout - firstmate never writes to the observed project and never starts, stops, or restarts its process; every write is a crewmate's, in its own worktree, behind the project's delivery mode.
+A session whose observed process dies reports one final log window and then releases itself, giving back its poll shim, its share of the watcher cadence, and its supervision claim, and keeping only the record the captain re-arms from.
 
 ## Dispatch profiles
 

@@ -55,7 +55,7 @@ With it you can catch a strategy opening a third position when the code declares
 Pick the log source from what the project actually exposes, then arm it:
 
 ```sh
-bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>] [--ignore <ere>] [--silence <secs>] [--cadence <secs>]
+bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>] [--ignore <ere>] [--silence <secs>] [--cadence <secs>] [--max-lines <n>] [--from-start]
 ```
 
 - `--source file:<path>` when the project writes a log file.
@@ -66,6 +66,8 @@ bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>
 - `--ignore` drops the known-benign chatter (heartbeats, health checks) so it never costs a wake.
 - `--silence <secs>` when the project is supposed to be producing output; going quiet is itself a finding.
 - `--cadence <secs>` how often the log is actually sampled while this session is armed (default 30s; the fleet default is 300s).
+- `--max-lines <n>` caps each section of a stashed finding payload (default 200), so an incident matching on nearly every line cannot blow up the very wake that matters most.
+- `--from-start` replays the log's existing content instead of starting at its current end; use it only when the history is the point.
 
 Arming starts at the current end of the log, so it does not wake you with the project's entire history.
 Tell the captain what is now being watched and what you will be watching for, in their language.
