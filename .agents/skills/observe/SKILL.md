@@ -69,6 +69,10 @@ bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>
 - `--max-lines <n>` caps each section of a stashed finding payload (default 200), so an incident matching on nearly every line cannot blow up the very wake that matters most.
 - `--from-start` replays the log's existing content instead of starting at its current end; use it only when the history is the point.
 
+Every pattern is an extended regular expression, and `arm` refuses one it cannot compile - including a combination of `--anomaly` and `--event` that is only invalid together, such as a stray trailing `|`, because the poll matches on the two combined.
+A refusal is not an obstacle to work around: an uncompilable pattern matches nothing, so the session would watch the project blind.
+Fix the pattern the refusal names and arm again.
+
 Arming starts at the current end of the log, so it does not wake you with the project's entire history.
 Tell the captain what is now being watched and what you will be watching for, in their language.
 

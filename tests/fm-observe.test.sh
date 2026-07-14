@@ -88,6 +88,15 @@
 #           (mm) a stop is confirmed over a grace window, never on one poll. A process manager's
 #                restart gap looks exactly like a death, and convicting on it released the
 #                session - shim, cadence and supervision claim, irreversibly - on a live project
+#           (nn) the pattern is validated as the poll COMPILES it, not one flag at a time. The
+#                poll combines them, so `--anomaly 'error|' --event 'order'` - each valid alone -
+#                armed a session whose combined expression a strict grep cannot compile: the
+#                counts stayed non-zero while the matched set was empty, so firstmate woke every
+#                cadence period with no evidence and nothing to suppress, forever
+#           (oo) a teardown interrupted part-way is FINISHED by the next poll. Marking the
+#                session gone before releasing it left one that was armed but permanently
+#                silent - the shim, the fleet's fast cadence and the guards' demand for a live
+#                watcher all outliving the project, with every later poll exiting on the marker
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -1188,3 +1197,117 @@ if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
 else
   pass "poll: stop-confirmation grace skipped (no /proc and no lsof on this host)"
 fi
+
+# --- (nn) the pattern is validated as the poll COMPILES it ----------------------
+#
+# The poll hands grep the anomaly and the event COMBINED, as `(anomaly)|(event)`. Validating
+# each flag ALONE therefore validates a string the poll never runs: `--anomaly 'error|'` and
+# `--event 'order'` each compile, while `(error|)|(order)` is an empty subexpression. The poll's
+# greps are wrapped in `|| true`, so the failure is silent - the anomaly and event COUNTS stay
+# non-zero (they come from their own greps) while the matched set is empty, and an empty matched
+# set skips the suppression gate, the payload, and the ledger alike. firstmate is then woken
+# every cadence period, forever, with no evidence file and no suppression: the exact wake storm
+# the ledger exists to prevent.
+new_home combined-ere
+# GNU grep accepts an empty subexpression; a POSIX-strict grep (macOS/BSD, ugrep, busybox)
+# refuses it. So the bug is invisible on a GNU host and fatal on the captain's laptop, and the
+# invariant under test is not "this pattern is rejected" but "arm validates the very string the
+# poll compiles". Stub a strict grep to prove it on every host.
+STRICT_BIN="$HOME_DIR/strict-grep-bin"
+REAL_GREP=$(command -v grep)
+mkdir -p "$STRICT_BIN"
+cat > "$STRICT_BIN/grep" <<EOF
+#!/usr/bin/env bash
+# A POSIX-strict grep: an empty (sub)expression is an error, as it is on macOS/BSD and ugrep.
+for a in "\$@"; do
+  case "\$a" in
+    *'|)'*|*'(|'*) printf 'grep: empty (sub)expression\n' >&2; exit 2 ;;
+  esac
+done
+exec $(printf '%q' "$REAL_GREP") "\$@"
+EOF
+chmod +x "$STRICT_BIN/grep"
+
+if err=$(PATH="$STRICT_BIN:$PATH" FM_HOME="$HOME_DIR" "$OBSERVE" \
+  arm app --source "file:$LOG" --anomaly 'error|' --event 'order' 2>&1 >/dev/null); then
+  fail "(nn) arm must refuse patterns whose COMBINED expression the poll cannot compile"
+fi
+assert_contains "$err" "combined" \
+  "(nn) the refusal must name the combined expression, not leave the captain to guess which flag is bad"
+assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+  "(nn) a refused combination must not have armed a session that can only wake with no evidence"
+
+# The refusal is about the expression the poll RUNS, never a blanket ban: the same anomaly the
+# strict grep compiles on its own still arms.
+PATH="$STRICT_BIN:$PATH" FM_HOME="$HOME_DIR" "$OBSERVE" arm app --source "file:$LOG" \
+  --anomaly 'error|' >/dev/null 2>&1 \
+  || fail "(nn) a pattern the poll CAN compile must still arm"
+
+# And the poll never runs blind on patterns it cannot compile - a session armed against a
+# permissive grep can be polled against a strict one, and a session file can be hand-edited. It
+# says so once, instead of silently matching nothing forever or storming with no evidence.
+new_home blind-session
+observe arm app --source "file:$LOG" --anomaly 'ERROR' >/dev/null
+sed -i.bak 's/^anomaly=.*/anomaly=ERROR(/' "$HOME_DIR/state/observe-app/session"
+printf 'ERROR boom\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(nn) a session whose patterns cannot compile must say so: got '$out'"
+assert_contains "$out" "blind" "(nn) the wake must say the session can never match, so firstmate re-arms it"
+out=$(check app)
+[ -z "$out" ] || fail "(nn) an uncompilable session must be reported once, not every sweep: got '$out'"
+observe arm app --source "file:$LOG" --anomaly 'ERROR' >/dev/null
+assert_absent "$HOME_DIR/state/observe-app/reported-bad-pattern" \
+  "(nn) a re-arm with valid patterns must clear the blind-session marker"
+pass "arm: the combined expression the poll compiles is what arm validates, and the poll never runs blind"
+
+# --- (oo) an interrupted teardown is finished by the next poll -------------------
+#
+# release_session gives back everything the session holds over the FLEET: the supervision claim,
+# the poll shim, and the fast check cadence every other check is swept at. Marking the session
+# terminally gone BEFORE that release left a fatal window - a poll killed in it (FM_CHECK_TIMEOUT,
+# a watcher restart) left a session armed but permanently silent: every later poll exited early on
+# the marker, while the shim, config/observe.env's fast cadence and the guards' demand for a live
+# watcher all outlived the project. Only a manual stop could clear it, which is exactly what the
+# self-release exists to avoid.
+new_home teardown-crash
+CRASH_ENV="$HOME_DIR/config/observe.env"
+observe arm app --source "file:$LOG" >/dev/null
+sleep 0.1 &
+DEAD=$!
+wait "$DEAD" 2>/dev/null || true
+printf 'ERROR Traceback: the death\n' >> "$LOG"
+sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+
+# A reader that exits kills the poll with SIGPIPE at the printf that delivers the stop wake, so
+# it dies with the teardown unstarted.
+bash "$HOME_DIR/state/observe-app.check.sh" 2>/dev/null | head -n 0 || true
+assert_absent "$HOME_DIR/state/observe-app/reported-gone" \
+  "(oo) a stop whose wake never went out must not be marked reported"
+
+# The stop was never delivered, so the next poll delivers it AND completes the release.
+out=$(check app)
+assert_contains "$out" "process stopped" \
+  "(oo) a stop wake killed before it was delivered must be re-reported, never silently dropped"
+assert_absent "$HOME_DIR/state/observe-app.check.sh" "(oo) the shim must be given back"
+assert_absent "$CRASH_ENV" "(oo) the fleet's fast check cadence must be given back"
+[ "$(sup_status)" = "0 0 0" ] || fail "(oo) the supervision claim must be dropped, got '$(sup_status)'"
+
+# The other half of the same window: a session already marked gone whose release did not finish -
+# the shape a poll killed anywhere inside the teardown leaves behind. The next poll must FINISH
+# the release, not exit on the marker and leave the fleet holding a dead session forever.
+observe arm app --source "file:$LOG" >/dev/null
+sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+: > "$HOME_DIR/state/observe-app/reported-gone"
+rm -f "$HOME_DIR/state/observe-app/released"
+[ "$(sup_status)" = "0 1 1" ] || fail "(oo) the half-torn-down session must start out still claiming a watcher"
+
+out=$(check app)
+[ -z "$out" ] || fail "(oo) an already-reported stop must not wake firstmate again: got '$out'"
+assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+  "(oo) a poll that finds the session already marked gone must finish the release, not leave the shim armed"
+assert_absent "$CRASH_ENV" \
+  "(oo) a half-released session must never keep the whole fleet on the fast check sweep"
+assert_present "$HOME_DIR/state/observe-app/released" "(oo) the release must be completed"
+[ "$(sup_status)" = "0 0 0" ] || fail "(oo) a dead project must not keep demanding a watcher, got '$(sup_status)'"
+assert_present "$HOME_DIR/state/observe-app/session" "(oo) the session record must still survive for a re-arm"
+pass "poll: a teardown interrupted part-way is finished by the next poll, never left armed and frozen"

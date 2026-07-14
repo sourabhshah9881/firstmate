@@ -82,8 +82,27 @@
 # Only once the grace has elapsed is the project stopped: one wake carrying the last readable
 # log window, then the session releases itself. The rescan runs only on the rare
 # all-pids-dead path, so the steady-state poll pays nothing for it.
+#
+# That self-release is ORDERED so a poll killed inside it leaves a state the next poll finishes:
+# the wake is printed first (nothing else could recover it - releasing the shim first would take
+# away the poll that would re-report the stop), then the obligations are given back (the
+# supervision claim, the shim, the fast cadence), and only THEN is the session marked terminally
+# gone. Marking it gone first left a session that was armed but permanently silent: every later
+# poll exited early on the marker while the shim, the sped-up sweep, and the guards' demand for
+# a live watcher all outlived the project. Releasing is idempotent, so a poll that finds the
+# session already marked gone finishes the release rather than returning silently - reaching
+# that line at all proves a previous teardown did not complete, because a completed one removes
+# the shim this poll ran from.
 # Everything else is absorbed silently, as is a repeat of a finding already reported (see
 # the suppression ledger below). Matching is case-insensitive ERE.
+#
+# PATTERNS ARE VALIDATED AS THE POLL WILL COMPILE THEM, not one by one: the poll hands grep the
+# anomaly and the event COMBINED, as `(anomaly)|(event)`, so that combined string is what arm
+# validates (matched_ere builds it for both, so the validated string and the compiled string are
+# the same string by construction). A pattern grep cannot compile makes it exit 2 having printed
+# nothing, straight into the poll's `|| true`, which silently empties that grep's result - so an
+# unvalidated pattern either blinds the session outright (an --ignore that drops the whole
+# window) or wakes firstmate every cadence period with no evidence and nothing to suppress.
 #
 # On a wake, the full new window is stashed at state/observe-<project>/pending/<ts>.log
 # and the one printed line points at it, so the wake reason stays compact and firstmate
@@ -190,6 +209,10 @@ Usage:
                          minimum 1; a payload with no evidence is never a wake)
       --from-start       replay existing log content instead of starting at the
                          current end of the log (default: start at the end)
+      A pattern grep cannot compile is refused, because it would match nothing and
+      leave the session blind. The poll matches on --anomaly and --event COMBINED,
+      as ((anomaly)|(event)), so that combined expression is validated too: two
+      patterns that are only invalid together (a stray trailing |) are refused.
 
   fm-observe.sh poll <project>
       Sample the log. Prints ONE line iff firstmate should wake, nothing otherwise.
@@ -453,20 +476,48 @@ assert_no_newline() {  # <flag> <value>
   esac
 }
 
+# The ONE owner of "the expression the poll compiles to find the matched lines". The poll
+# combines the two patterns, so `($anomaly)|($event)` - not either pattern alone - is what grep
+# is actually handed, and arm must validate THAT. A pattern valid alone can be invalid combined:
+# a trailing alternation bar is the reachable case, and a pipe-separated list is exactly how
+# these patterns are written, so `--anomaly 'error|' --event 'order'` passes a per-pattern check
+# while `(error|)|(order)` is an empty subexpression that a strict grep refuses to compile.
+# Validating one string and compiling another is the whole class of bug; both sides build the
+# string here instead.
+matched_ere() {  # <anomaly> <event> -> the ERE the poll runs, empty when neither is set
+  local anomaly=${1:-} event=${2:-}
+  if [ -n "$anomaly" ] && [ -n "$event" ]; then
+    printf '(%s)|(%s)\n' "$anomaly" "$event"
+  elif [ -n "$anomaly" ]; then
+    printf '%s\n' "$anomaly"
+  elif [ -n "$event" ]; then
+    printf '%s\n' "$event"
+  fi
+}
+
+# 0 when grep can compile this ERE. Empty input, so validity is all this tests: grep exits 0 or
+# 1 for a pattern it compiled, and 2 only for one it could not.
+ere_compiles() {  # <ere>
+  local re=${1:-} rc=0
+  [ -n "$re" ] || return 0
+  printf '' | grep -Eq -- "$re" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ]
+}
+
 # Every pattern is handed to `grep -E` inside the poll, and an INVALID ERE makes grep exit 2
 # having printed nothing. The poll wraps each grep in `|| true`, so an invalid pattern does
 # not fail the check - it silently empties its result. An invalid --ignore therefore drops
 # the ENTIRE window, so no anomaly and no event can ever match again and the session is
 # permanently blind, with the explanation discarded along with the check's stderr. An invalid
-# --anomaly or --event is the same silent no-match, narrower. So a pattern that grep cannot
-# compile is refused at arm, where the captain sees exactly why, rather than accepted into a
-# session that can never fire. Empty input, so validity is all this tests: grep exits 0 or 1
-# for a pattern it compiled, and 2 only for one it could not.
+# --anomaly or --event is the same silent no-match, narrower - and a combined pattern grep
+# cannot compile leaves the anomaly and event COUNTS non-zero while the matched set is empty,
+# so the wake fires with no evidence, no ledger entry, and therefore no suppression: firstmate
+# is woken every cadence period forever. So a pattern grep cannot compile is refused at arm,
+# where the captain sees exactly which one is bad, rather than accepted into a session that can
+# never fire.
 assert_valid_ere() {  # <flag> <ere>
-  local flag=$1 re=$2 rc=0
-  [ -n "$re" ] || return 0
-  printf '' | grep -Eq -- "$re" 2>/dev/null || rc=$?
-  [ "$rc" -le 1 ] || die "$flag is not a valid extended regular expression: $re"
+  local flag=$1 re=$2
+  ere_compiles "$re" || die "$flag is not a valid extended regular expression: $re"
 }
 
 cmd_arm() {
@@ -519,6 +570,9 @@ cmd_arm() {
   assert_valid_ere --anomaly "$anomaly"
   assert_valid_ere --event "$event"
   assert_valid_ere --ignore "$ignore"
+  # The poll compiles the two together, so the combined form is validated as the poll will
+  # actually run it - built by the same owner, never re-spelled here.
+  assert_valid_ere '--anomaly combined with --event' "$(matched_ere "$anomaly" "$event")"
   case "$silence" in ''|*[!0-9]*) die "--silence must be a whole number of seconds" ;; esac
   case "$maxlines" in ''|*[!0-9]*) die "--max-lines must be a whole number" ;; esac
   # A cap of 0 would write a payload with no evidence in it at all, and record an empty ledger
@@ -560,7 +614,7 @@ cmd_arm() {
   # already-reported findings must never silence this one.
   rm -f "$sdir/reported-gone" "$sdir/reported-silence" "$sdir/reported-unreachable" \
     "$sdir/needs-prime" "$sdir/released" "$sdir/reported-lines" "$sdir/reported-lines.next" \
-    "$sdir/missing-since"
+    "$sdir/missing-since" "$sdir/reported-bad-pattern"
   rm -f "$(shim_stamp_file "$proj")"
 
   # Start at the current end of the log unless asked to replay: arming must not
@@ -949,11 +1003,17 @@ record_reported_lines() {  # <session-dir> <key set>
   mv "$sdir/reported-lines.next" "$sdir/reported-lines"
 }
 
-# Give back everything a session holds over the fleet once its project's process is gone:
-# the poll shim (which can never fire again - the log is frozen) and this session's share
-# of the fast watcher cadence. The session file and the findings journal are deliberately
-# KEPT, so the captain still sees the session in `status` and can re-arm it after a
-# restart; only the obligations are released, never the record.
+# Give back everything a session holds over the fleet once its project's process is gone: the
+# supervision claim (the `released` marker is what drops it - fm-supervision-lib.sh skips a
+# released session, so fm-guard.sh and fm-turnend-guard.sh stop demanding a live watcher), the
+# poll shim (which can never fire again - the log is frozen), and this session's share of the
+# fast watcher cadence. The session file and the findings journal are deliberately KEPT, so the
+# captain still sees the session in `status` and can re-arm it after a restart; only the
+# obligations are released, never the record.
+#
+# Every step is idempotent, and each step alone is safe: a poll killed part-way through leaves
+# less held than before, and the caller finishes the rest. So releasing twice is normal, never
+# an error - it is how a half-finished teardown is repaired.
 release_session() {  # <project> <session-dir>
   local proj=$1 sdir=$2
   : > "$(released_marker "$proj")"
@@ -965,7 +1025,7 @@ cmd_poll() {
   local proj=${1:-}
   [ -n "$proj" ] || die "poll needs a project name"
   proj=$(require_project_name "$proj") || exit 1
-  local sdir sfile source anomaly event ignore silence maxlines pids
+  local sdir sfile source anomaly event ignore silence maxlines pids match_re
   local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
   local payload rel ts parts summary quiet_for n_matched keyed shown_keys live gone=0 unreachable=0
   local missing_since missing_for=0
@@ -986,6 +1046,20 @@ cmd_poll() {
   # A session file written before the arm-time floor existed could still carry 0, and a payload
   # with no evidence in it is never worth a wake.
   [ "$maxlines" -gt 0 ] || maxlines=200
+
+  # Arm refuses a pattern grep cannot compile, so this holds by construction for any session
+  # armed by this version - but the poll must not TRUST that, because grep is resolved at run
+  # time and a session armed against a permissive grep can be polled against a strict one, and
+  # a session file can be hand-edited. A pattern that will not compile makes every grep below
+  # exit 2 into a `|| true`, which silently empties its result: the session then either goes
+  # permanently blind or wakes forever with no evidence and no suppression. Say so, once, rather
+  # than doing either.
+  match_re=$(matched_ere "$anomaly" "$event")
+  if ! ere_compiles "$ignore" || ! ere_compiles "$match_re"; then
+    report_once "$sdir/reported-bad-pattern" \
+      "observe $proj: this session's log patterns are not a valid expression, so nothing can ever match and the session is blind; re-arm it with valid --anomaly/--event/--ignore patterns"
+    exit 0
+  fi
 
   # Whether the app stopped is decided here but REPORTED after the read below. A dying
   # process's last window - the traceback, the fatal error, the rejected order that
@@ -1026,9 +1100,17 @@ cmd_poll() {
   else
     rm -f "$sdir/missing-since"
   fi
-  # Already reported: the log is frozen, and only a re-arm after a restart makes this
-  # session meaningful again. Stay quiet rather than re-reading a dead project's log.
+  # Already reported: the log is frozen, and only a re-arm after a restart makes this session
+  # meaningful again. Stay quiet rather than re-reading a dead project's log - but finish the
+  # release first, because reaching this line AT ALL proves it did not finish. The stop path
+  # releases the session and only then marks it terminally gone, so a poll can only be running
+  # here if the shim outlived the release that should have removed it: a previous poll was
+  # killed mid-teardown (FM_CHECK_TIMEOUT, a watcher restart), leaving the fleet pinned to the
+  # fast check cadence and the guards demanding a live watcher for a project that is already
+  # dead, with every later poll exiting here in silence and nothing left to notice. Releasing
+  # is idempotent, so finishing it costs nothing and closes the window for good.
   if [ "$gone" -eq 1 ] && [ -e "$sdir/reported-gone" ]; then
+    release_session "$proj" "$sdir"
     exit 0
   fi
   # Missing, but not yet for long enough to convict: the project is probably mid-restart. Say
@@ -1097,14 +1179,10 @@ cmd_poll() {
     [ -n "$event_lines" ] && n_event=$(printf '%s\n' "$event_lines" | grep -c '' || true)
 
     # A line can be both an anomaly and an event ("ERROR order rejected" is both), so the
-    # payload lists the ordered union once rather than repeating it under each heading.
-    if [ -n "$anomaly" ] && [ -n "$event" ]; then
-      matched=$(printf '%s\n' "$filtered" | grep -Ei -- "($anomaly)|($event)" || true)
-    elif [ -n "$anomaly" ]; then
-      matched=$anom_lines
-    elif [ -n "$event" ]; then
-      matched=$event_lines
-    fi
+    # payload lists the ordered union once rather than repeating it under each heading. The
+    # expression comes from matched_ere, the same builder arm validated, so the set the wake
+    # decision counts and the set the payload and the ledger carry can never diverge.
+    [ -n "$match_re" ] && matched=$(printf '%s\n' "$filtered" | grep -Ei -- "$match_re" || true)
   fi
 
   # What will actually ride in the payload's matched section, resolved HERE, before the
@@ -1204,6 +1282,16 @@ cmd_poll() {
   # watcher (fm-guard.sh, fm-turnend-guard.sh) for a session that is already over -
   # forever, unless firstmate remembered to run stop by hand. The session record and the
   # findings journal survive, so a re-arm after a restart is one command.
+  #
+  # The ORDER here is what makes that safe against a poll killed part-way through it. The wake
+  # goes out first, because nothing else can recover it: releasing before printing would remove
+  # the very shim a later poll would need to re-report the stop, and the captain would never
+  # hear that the project died. Then the fleet-visible obligations go back - the shim, the fast
+  # cadence, the supervision claim - and only THEN is the session marked terminally gone. Marking
+  # it gone first left a poll that died in between with a session that was armed but permanently
+  # silent: reported-gone made every later poll exit early, while the shim, the sped-up sweep and
+  # the watcher demand all outlived the project. Marking it last means a poll killed anywhere in
+  # this sequence leaves a state the next poll FINISHES, at worst re-reporting the stop.
   if [ "$gone" -eq 1 ]; then
     summary="observe $proj: process stopped (pid ${pids// /,} no longer running, and no live process has been found under projects/$proj for ${missing_for}s); log is frozen, re-arm after a restart"
     if [ -n "$payload" ]; then
@@ -1213,9 +1301,10 @@ cmd_poll() {
     else
       summary="$summary; no final log output was readable"
     fi
-    report_once "$sdir/reported-gone" "$summary"
+    printf '%s\n' "$summary"
     commit_cursor "$sdir"
     release_session "$proj" "$sdir"
+    : > "$sdir/reported-gone"
     exit 0
   fi
 
