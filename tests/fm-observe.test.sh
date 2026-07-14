@@ -980,3 +980,119 @@ assert_absent "$HOME_DIR/state/observe-app.check.sh" "(ii) a refused cap must no
 observe arm app --source "file:$LOG" --max-lines 1 >/dev/null \
   || fail "(ii) the smallest usable cap must still be accepted"
 pass "arm: --max-lines 0 is refused, so an evidence-free wake every cadence period is impossible"
+
+# --- (jj) a restarted project is adopted, never reported as stopped -------------
+#
+# A project restarted by its own process manager (pm2, systemd, a supervisor, a reloader)
+# comes back under NEW pids, so every pid recorded at arm time is dead while the project is
+# very much alive. Pinning the stop signal to those pids reported a stop, released the
+# session's shim, cadence and supervision claim, and silently ended observation on a running
+# project - the one failure the observer can never be allowed to have.
+new_home restart
+if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
+  observe arm app --source "file:$LOG" >/dev/null
+
+  # The arm-time process dies and the project comes back under a new pid, exactly as a
+  # process manager would restart it.
+  sleep 0.1 &
+  OLD_PID=$!
+  wait "$OLD_PID" 2>/dev/null || true
+  sed -i.bak "s/^pids=.*/pids=$OLD_PID/" "$HOME_DIR/state/observe-app/session"
+
+  ( cd "$HOME_DIR/projects/app" && exec sleep 30 ) &
+  NEW_PID=$!
+  sleep 0.3
+
+  printf 'INFO restarted and trading again\n' >> "$LOG"
+  out=$(check app)
+  kill "$NEW_PID" 2>/dev/null || true
+
+  assert_not_contains "$out" "process stopped" \
+    "(jj) a project running under NEW pids must never be reported as stopped"
+  [ -z "$out" ] || fail "(jj) benign traffic from the restarted project must stay silent: got '$out'"
+  assert_present "$HOME_DIR/state/observe-app.check.sh" \
+    "(jj) a restarted project must keep its poll shim: observation continues"
+  assert_absent "$HOME_DIR/state/observe-app/released" \
+    "(jj) a live project's session must not release itself"
+  grep -qx "pids=$NEW_PID" "$HOME_DIR/state/observe-app/session" \
+    || fail "(jj) the rediscovered pids must be adopted into the session record, got: $(grep '^pids=' "$HOME_DIR/state/observe-app/session")"
+
+  # The rediscovery must not blunt the real signal: with the project genuinely gone, the stop
+  # is still reported once, with its final window, and the session still releases itself.
+  wait "$NEW_PID" 2>/dev/null || true
+  printf 'ERROR Traceback: fatal shutdown\n' >> "$LOG"
+  out=$(check app)
+  [ "$(nlines "$out")" = "1" ] || fail "(jj) a genuinely stopped project must still wake once: got '$out'"
+  assert_contains "$out" "process stopped" "(jj) real death must still be reported as a stop"
+  assert_contains "$out" "final log window" "(jj) the stop wake must still carry the final log window"
+  assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+    "(jj) a genuinely stopped project must still release its shim"
+  pass "poll: a restarted project is adopted under its new pids, while a real stop is still reported once"
+else
+  pass "poll: restart adoption skipped (no /proc and no lsof on this host)"
+fi
+
+# --- (kk) an unusable pattern is refused at arm --------------------------------
+#
+# An invalid ERE makes `grep -E` exit 2 having printed nothing, and the poll wraps every grep
+# in `|| true`. An invalid --ignore therefore empties the ENTIRE window, so no anomaly and no
+# event can ever match again: the session is permanently blind, and run_check discards the
+# stderr that would have explained it. A newline in a value is the same class of silent
+# corruption - the session file is key=value LINES, so the rest of the value is dropped.
+new_home badpattern
+for bad_flag in --anomaly --event --ignore; do
+  observe arm app --source "file:$LOG" "$bad_flag" 'ERROR(' >/dev/null 2>&1 \
+    && fail "(kk) arm must refuse an uncompilable ERE passed to $bad_flag"
+  assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+    "(kk) a refused $bad_flag pattern must not have armed a shim that can never match"
+done
+err=$(FM_HOME="$HOME_DIR" "$OBSERVE" arm app --source "file:$LOG" --ignore 'ERROR(' 2>&1 >/dev/null)
+assert_contains "$err" "not a valid extended regular expression" \
+  "(kk) the refusal must say why, rather than leaving the captain to guess"
+
+observe arm app --source "file:$LOG" --anomaly 'ERROR
+heartbeat' >/dev/null 2>&1 \
+  && fail "(kk) arm must refuse a pattern carrying a newline, which the session file truncates"
+observe arm app --source "file:$LOG
+extra=1" >/dev/null 2>&1 \
+  && fail "(kk) arm must refuse a --source carrying a newline"
+assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+  "(kk) a refused newline value must not have armed a shim"
+
+# A legitimate ERE with the same characters still arms, so the guard cannot be a blanket ban.
+observe arm app --source "file:$LOG" --anomaly 'ERROR|(WARN .*retry)' --ignore 'heartbeat|ping' >/dev/null \
+  || fail "(kk) a valid ERE must still arm"
+printf 'heartbeat ok\nWARN connection retry 1\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(kk) the armed patterns must actually triage: got '$out'"
+pass "arm: an uncompilable or newline-carrying pattern is refused, instead of arming a permanently blind session"
+
+# --- (ll) the ledger is stamped only after the wake is delivered ----------------
+#
+# record_reported_lines used to stamp the suppression ledger BEFORE the payload was written and
+# the wake line printed. A poll killed in that window - the watcher's FM_CHECK_TIMEOUT, a failed
+# payload write - marked the finding as already reported while firstmate was never woken, so it
+# stayed absorbed for the whole cooldown: the finding was swallowed silently. Stamping last fails
+# the other way, toward one duplicate wake.
+new_home ledger-order
+observe arm app --source "file:$LOG" >/dev/null
+printf 'ERROR Traceback: division by zero\n' >> "$LOG"
+
+# A reader that exits before the poll prints kills it with SIGPIPE at exactly the printf that
+# delivers the wake - the poll dies with the finding undelivered.
+bash "$HOME_DIR/state/observe-app.check.sh" 2>/dev/null | head -n 0 || true
+if [ -s "$HOME_DIR/state/observe-app/reported-lines" ]; then
+  fail "(ll) a poll that died before delivering its wake must not record the finding as reported"
+fi
+
+# The cursor advanced past the line, so only the ledger can bring this finding back - which is
+# the whole point: an undelivered finding must still reach firstmate.
+printf 'ERROR Traceback: division by zero\n' >> "$LOG"
+out=$(check app)
+[ "$(nlines "$out")" = "1" ] || fail "(ll) an undelivered finding must wake on the next poll, not be absorbed: got '$out'"
+assert_contains "$out" "anomalies" "(ll) the recovered wake must still name the finding"
+assert_present "$HOME_DIR/state/observe-app/reported-lines" \
+  "(ll) a delivered wake must record its lines, so the repeat is absorbed"
+out=$(check app)
+[ -z "$out" ] || fail "(ll) once delivered, the repeat must be absorbed as before: got '$out'"
+pass "poll: a finding is recorded as reported only after its wake is actually delivered"

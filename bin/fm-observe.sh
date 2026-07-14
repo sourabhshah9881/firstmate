@@ -56,8 +56,19 @@
 #   - anomaly regex matched (default covers error/exception/traceback/fatal/panic)
 #   - event regex matched (opt-in: the lines whose BEHAVIOR firstmate must judge
 #     against the project's declared constraints, e.g. order/position lines)
-#   - the log source went unreachable, or every recorded pid died (the app stopped)
+#   - the log source went unreachable, or the app stopped (see STOP DETECTION below)
 #   - silence past --silence seconds, when output was expected
+#
+# STOP DETECTION: a dead recorded pid is a suspicion, never the verdict. A project restarted
+# by its own process manager - pm2, systemd, a supervisor, a full-restart reloader - comes
+# back under NEW pids, so every pid recorded at arm time is dead while the project is very
+# much alive. Reporting that as a stop would end observation (the session releases itself)
+# on a project that is still running. So once every recorded pid is dead, the poll re-runs
+# the SAME generic discovery `list` uses (running_processes: a live process whose cwd is
+# under projects/<name>), and adopts whatever it finds into the session record instead of
+# declaring a stop. Only when discovery genuinely finds nothing is the project stopped: one
+# wake carrying the last readable log window, then the session releases itself. The rescan
+# runs only on the rare all-pids-dead path, so the steady-state poll pays nothing for it.
 # Everything else is absorbed silently, as is a repeat of a finding already reported (see
 # the suppression ledger below). Matching is case-insensitive ERE.
 #
@@ -156,9 +167,11 @@ Usage:
       Sample the log. Prints ONE line iff firstmate should wake, nothing otherwise.
       This is the body of the generated check shim; the watcher calls it. A repeat
       of a finding already reported is absorbed until it changes or its cooldown
-      (FM_OBSERVE_REPEAT_COOLDOWN, default 900s) elapses. Once the observed process
-      is confirmed gone, the stop is reported once and the session releases itself:
-      the shim and the fast watcher cadence go back, and only its record remains.
+      (FM_OBSERVE_REPEAT_COOLDOWN, default 900s) elapses. A project whose recorded
+      pids are all dead is re-discovered before anything is reported, so a restart
+      under a process manager is adopted rather than mistaken for a stop. Only once
+      discovery finds nothing is the stop reported, once, and the session releases
+      itself: the shim and the fast watcher cadence go back, and its record remains.
 
   fm-observe.sh status [<project>]
       Show sessions, their state (armed, or released after the project stopped),
@@ -284,6 +297,14 @@ running_processes() {  # [--all]
   done < <(proc_table)
 }
 
+# The pids of a project's live processes, from the one generic discovery above. Arm records
+# them, and the poll re-runs this before it may declare a project stopped, so both answer
+# "is this project running" the same way and neither carries its own copy of the rule.
+discover_project_pids() {  # <project> -> space-separated pids, empty when nothing is running
+  local proj=$1
+  running_processes | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -
+}
+
 cmd_list() {
   local all=${1:-} procs dir proj rows pids ports cmd
   [ -d "$PROJECTS" ] || die "no projects directory at $PROJECTS"
@@ -352,6 +373,26 @@ session_get() {  # <session-file> <key>
   done < "$file"
 }
 
+# Replace one key in the session record, in place and atomically, so a poll killed mid-write
+# (the watcher's FM_CHECK_TIMEOUT) can never leave a half-written session file behind. Values
+# are newline-free by construction: arm refuses a newline in any value it records, and the
+# only key rewritten here is the discovered pid list.
+session_set() {  # <session-file> <key> <value>
+  local file=$1 key=$2 value=$3 tmp line
+  tmp="$file.next"
+  : > "$tmp" || return 1
+  if [ -f "$file" ]; then
+    while IFS= read -r line; do
+      case "$line" in
+        "$key"=*) continue ;;
+      esac
+      printf '%s\n' "$line" >> "$tmp"
+    done < "$file"
+  fi
+  printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  mv "$tmp" "$file"
+}
+
 # --- arm --------------------------------------------------------------------
 
 # A follow-style source blocks by design, so it would hold a watcher check open for its
@@ -368,6 +409,32 @@ reject_follow_source() {  # <command>
   if printf '%s' "$cmd" | grep -Eq '(^|[|;&[:space:]])less[[:space:]]+\+F'; then
     die "refusing a follow-style source: it never returns, and observation must never block the supervision loop."
   fi
+}
+
+# Every value arm records is written as one `key=value` LINE of the session file, and
+# session_get reads it back line by line. A value carrying a newline is therefore silently
+# truncated at the first line, and its remainder is parsed back as a stray key - so the
+# session firstmate thinks it armed is not the one the poll runs.
+assert_no_newline() {  # <flag> <value>
+  case "$2" in
+    *$'\n'*) die "$1 must not contain a newline: it is recorded as one line of the session file, so the rest of the value would be silently dropped" ;;
+  esac
+}
+
+# Every pattern is handed to `grep -E` inside the poll, and an INVALID ERE makes grep exit 2
+# having printed nothing. The poll wraps each grep in `|| true`, so an invalid pattern does
+# not fail the check - it silently empties its result. An invalid --ignore therefore drops
+# the ENTIRE window, so no anomaly and no event can ever match again and the session is
+# permanently blind, with the explanation discarded along with the check's stderr. An invalid
+# --anomaly or --event is the same silent no-match, narrower. So a pattern that grep cannot
+# compile is refused at arm, where the captain sees exactly why, rather than accepted into a
+# session that can never fire. Empty input, so validity is all this tests: grep exits 0 or 1
+# for a pattern it compiled, and 2 only for one it could not.
+assert_valid_ere() {  # <flag> <ere>
+  local flag=$1 re=$2 rc=0
+  [ -n "$re" ] || return 0
+  printf '' | grep -Eq -- "$re" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ] || die "$flag is not a valid extended regular expression: $re"
 }
 
 cmd_arm() {
@@ -405,11 +472,21 @@ cmd_arm() {
 
   [ -d "$PROJECTS/$proj" ] || die "no project clone at projects/$proj"
   [ -n "$source" ] || die "arm needs --source file:<path> or --source 'cmd:<command>'"
+  assert_no_newline --source "$source"
   case "$source" in
-    file:*) : ;;
-    cmd:*) reject_follow_source "${source#cmd:}" ;;
+    file:*) [ -n "${source#file:}" ] || die "--source file: needs a path" ;;
+    cmd:*)
+      [ -n "${source#cmd:}" ] || die "--source cmd: needs a command"
+      reject_follow_source "${source#cmd:}"
+      ;;
     *) die "--source must start with file: or cmd:" ;;
   esac
+  assert_no_newline --anomaly "$anomaly"
+  assert_no_newline --event "$event"
+  assert_no_newline --ignore "$ignore"
+  assert_valid_ere --anomaly "$anomaly"
+  assert_valid_ere --event "$event"
+  assert_valid_ere --ignore "$ignore"
   case "$silence" in ''|*[!0-9]*) die "--silence must be a whole number of seconds" ;; esac
   case "$maxlines" in ''|*[!0-9]*) die "--max-lines must be a whole number" ;; esac
   # A cap of 0 would write a payload with no evidence in it at all, and record an empty ledger
@@ -425,7 +502,7 @@ cmd_arm() {
   shim=$(shim_file "$proj")
   mkdir -p "$sdir/pending" "$DATA/observe-$proj" || die "cannot create session state under $sdir"
 
-  pids=$(running_processes | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -)
+  pids=$(discover_project_pids "$proj")
 
   {
     printf 'project=%s\n' "$proj"
@@ -842,7 +919,7 @@ cmd_poll() {
   proj=$(require_project_name "$proj") || exit 1
   local sdir sfile source anomaly event ignore silence maxlines pids
   local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
-  local payload rel ts parts summary quiet_for n_matched keyed shown_keys gone=0 unreachable=0
+  local payload rel ts parts summary quiet_for n_matched keyed shown_keys live gone=0 unreachable=0
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -866,7 +943,22 @@ cmd_poll() {
   # killed it - is the single most valuable thing this observer can capture, and a wake
   # that said only "process stopped" would throw exactly that evidence away. So the final
   # window is still read, and rides along in the stop payload.
-  any_pid_alive "$pids" || gone=1
+  #
+  # A dead recorded pid is only a SUSPICION of a stop. The project may have been restarted
+  # by its own process manager and be running under new pids, in which case reporting a stop
+  # would release the session and silently end observation on a live project. So the
+  # suspicion is confirmed with the same generic discovery `list` uses, and live pids are
+  # adopted into the session record instead. Discovery walks the process table, so it runs
+  # ONLY here, on the rare all-recorded-pids-dead path - never on a healthy poll.
+  if ! any_pid_alive "$pids"; then
+    live=$(discover_project_pids "$proj")
+    if [ -n "$live" ]; then
+      session_set "$sfile" pids "$live"
+      pids=$live
+    else
+      gone=1
+    fi
+  fi
   # Already reported: the log is frozen, and only a re-arm after a restart makes this
   # session meaningful again. Stay quiet rather than re-reading a dead project's log.
   if [ "$gone" -eq 1 ] && [ -e "$sdir/reported-gone" ]; then
@@ -973,13 +1065,11 @@ cmd_poll() {
   # where firstmate has already dispatched or escalated. So a finding wakes only when it
   # carries a line firstmate has not already been woken with inside the cooldown. Decided
   # BEFORE the payload is written, so an absorbed repeat leaves no wake, no evidence file,
-  # and no trace. A stop is never suppressed: it is reported exactly once by its own marker,
-  # and it carries the final window.
+  # and no trace. The ledger itself is stamped only AFTER the wake line is printed (below).
+  # A stop is never suppressed: it is reported exactly once by its own marker, and it carries
+  # the final window.
   if [ "$gone" -eq 0 ] && [ -n "$matched" ]; then
-    if ! finding_has_unreported_line "$sdir" "$shown_keys"; then
-      exit 0
-    fi
-    record_reported_lines "$sdir" "$shown_keys"
+    finding_has_unreported_line "$sdir" "$shown_keys" || exit 0
   fi
 
   payload=''
@@ -992,11 +1082,13 @@ cmd_poll() {
     # on exactly the wake that matters most. The matched section keeps the lines this wake is
     # actually FOR (select_payload_lines); the window keeps its tail, because the newest lines
     # are the ones that describe where the project has got to.
+    # The wake still fires if the payload cannot be written (a full or unwritable state dir):
+    # a finding firstmate never hears about is strictly worse than one it hears about with no
+    # evidence file, so the pointer is dropped from the summary rather than the wake.
     {
       printf '# observe %s - %s\n' "$proj" "$ts"
       printf '# source: %s\n' "$source"
-      [ "$gone" -eq 1 ] && printf '# process: stopped (pid %s no longer running); this is its FINAL log window\n' "${pids// /,}"
-      [ "$gone" -eq 1 ] && [ "$unreachable" -eq 1 ] && printf '# note: the log source was also unreachable on this read\n'
+      [ "$gone" -eq 1 ] && printf '# process: stopped (pid %s no longer running, and no live process was found under projects/%s); this is its FINAL log window\n' "${pids// /,}" "$proj"
       printf '# new lines: %s (anomalies %s, events %s)\n' "$n_new" "$n_anom" "$n_event"
       if [ "$n_matched" -gt "$maxlines" ]; then
         printf '\n## matched (%s of %s; truncated, not-yet-reported lines kept first)\n' "$maxlines" "$n_matched"
@@ -1006,8 +1098,13 @@ cmd_poll() {
       [ -n "$matched_shown" ] && printf '%s\n' "$matched_shown"
       printf '\n## window (capped at %s lines)\n' "$maxlines"
       [ -n "$window" ] && printf '%s\n' "$window" | tail -n "$maxlines"
-    } > "$payload"
-    prune_pending "$sdir"
+    } 2>/dev/null > "$payload"
+    if [ -s "$payload" ]; then
+      prune_pending "$sdir"
+    else
+      rm -f "$payload"
+      payload=''
+    fi
   fi
 
   parts=''
@@ -1026,7 +1123,7 @@ cmd_poll() {
   # forever, unless firstmate remembered to run stop by hand. The session record and the
   # findings journal survive, so a re-arm after a restart is one command.
   if [ "$gone" -eq 1 ]; then
-    summary="observe $proj: process stopped (pid ${pids// /,} no longer running); log is frozen, re-arm after a restart"
+    summary="observe $proj: process stopped (pid ${pids// /,} no longer running, and no live process was found under projects/$proj); log is frozen, re-arm after a restart"
     if [ -n "$payload" ]; then
       summary="$summary; final log window (${n_win} lines"
       [ -n "$parts" ] && summary="$summary, $parts"
@@ -1039,8 +1136,22 @@ cmd_poll() {
     exit 0
   fi
 
-  summary="observe $proj: $parts in $n_new new log lines -> $rel"
+  if [ -n "$payload" ]; then
+    summary="observe $proj: $parts in $n_new new log lines -> $rel"
+  else
+    summary="observe $proj: $parts in $n_new new log lines (evidence payload could not be written under $sdir/pending)"
+  fi
   printf '%s\n' "$summary"
+
+  # Stamped only now, AFTER the wake line firstmate is woken by has actually been printed.
+  # Stamping before it claimed firstmate had been woken with these lines while the poll could
+  # still die first - the watcher's FM_CHECK_TIMEOUT kill, or a payload that could not be
+  # written - and the finding then stayed absorbed for the whole cooldown with no wake ever
+  # having happened. Stamping last fails the other way: at worst one duplicate wake, never a
+  # silently swallowed finding.
+  if [ -n "$shown_keys" ]; then
+    record_reported_lines "$sdir" "$shown_keys"
+  fi
 }
 
 # Keep the pending dir bounded; firstmate deletes what it has read, and a forgotten

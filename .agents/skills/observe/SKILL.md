@@ -166,6 +166,7 @@ Tell the captain observation has ended.
 The findings journal under `data/observe-<project>/` survives; the runtime session state does not, and the faster watcher cadence is released back to the fleet default.
 
 If the project stops on its own, you get one `process stopped` wake and then silence - the log is frozen, so re-arm after it restarts rather than waiting for wakes that can never come.
+A `process stopped` wake means the project is genuinely gone, not merely running under different pids: a project its own process manager restarted is re-discovered and adopted, and observation simply continues without a wake.
 That one wake carries the project's **final log window** in its payload, which is usually the traceback or fatal error that explains the death; read it before you conclude anything about why the project stopped.
 That same wake releases the session: the poll shim, the faster watcher cadence, and the supervision claim are all given back automatically, because a frozen log can never fire again.
 Its record survives (`status` shows it as `released`), so re-arming after the captain restarts the project is one `arm` command - and you do not need `stop` for a project that has already died.
