@@ -116,6 +116,17 @@
 #                stricter rule than arm used convicts a live project of having stopped. And a
 #                session that pinned NO pid is loudly degraded (q) rather than quietly blind -
 #                a watchdog that has stopped watching must never be silent about it
+#   poll     (tt) the same whole-line rule at the TAIL of a file: window, where (pp) fixed only the
+#                head. A block-buffered writer leaves the file mid-line in the STEADY state, so
+#                consuming to the end split a line on essentially every poll and neither half
+#                matched anything: "position 3 o" then "f 2 - LIMIT BREACHED" - the breach woke
+#                nobody. The fragment is held for the next poll, EXCEPT on the stop read, where no
+#                writer is left to finish the line and it is the traceback explaining the death
+#   list     (uu) discovery never discovers ITSELF. Its own subshells inherit the invoking cwd, so
+#                run from inside a clone they read as that project's processes. --all turns off the
+#                argv[0] filter that had been masking them, so `arm --all` pinned three subshells
+#                that were dead a second later and, the pid list being non-empty, skipped the
+#                no-pids banner: stop detection reported as ON, and a false stop on the first poll
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -1494,3 +1505,88 @@ assert_absent "$HOME_DIR/state/observe-app.check.sh" \
 assert_absent "$ORPHAN_ENV" \
   "(qq) an orphaned session must not strand the whole fleet on its fast check cadence"
 pass "poll: a shim whose session vanished cleans itself up instead of polling silently forever"
+
+# --- (tt) a file: window ends on a whole line too ------------------------------
+#
+# (pp) fixed the HEAD of a clipped window; the same defect sat at the TAIL. The poll consumed the
+# file all the way to its end, so a file the writer had left MID-LINE handed a fragment to triage
+# and then advanced the cursor past it. That is the steady state, not a race: a project logging
+# through a block-buffered redirect (`python bot.py > bot.log`, the commonest file: setup) flushes
+# on buffer boundaries, so a line is split on essentially every poll - and the two halves match no
+# pattern, so the constraint breach this observer EXISTS to catch woke nobody.
+new_home filetail
+observe arm app --source "file:$LOG" --event 'position [0-9]+ of [0-9]+' >/dev/null
+
+printf 'INFO position 3 o' >> "$LOG"
+out=$(check app)
+[ -z "$out" ] || fail "(tt) a trailing mid-line fragment must never be triaged as a line: got '$out'"
+
+printf 'f 2 - LIMIT BREACHED\n' >> "$LOG"
+out=$(check app)
+assert_contains "$out" "1 events in 1 new log lines" \
+  "(tt) the split line must reach firstmate as exactly ONE whole line once the writer finishes it"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep 'INFO position 3 of 2 - LIMIT BREACHED' "$HOME_DIR/$payload" \
+  "(tt) the constraint breach must reach the payload intact, not as two unmatchable halves"
+if grep -q 'position 3 o$' "$HOME_DIR/$payload"; then
+  fail "(tt) the held-back fragment must never appear in the payload as a line of its own"
+fi
+
+# The stop read is the ONE exception, and it must stay one: a dead writer will never terminate its
+# last line, and that unterminated line is the traceback that explains the death. Holding it back
+# would wait forever for a newline nobody is left to write, and throw the evidence away.
+sleep 0.1 &
+DEAD=$!
+wait "$DEAD" 2>/dev/null || true
+printf 'ERROR fatal: ZeroDivisionError in strategy.py:42' >> "$LOG"
+sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+
+out=$(check app)
+assert_contains "$out" "process stopped" "(tt) the stopped project must still be reported"
+assert_contains "$out" "final log window" "(tt) the stop wake must still carry the final window"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep 'ZeroDivisionError' "$HOME_DIR/$payload" \
+  "(tt) the stop read must FLUSH the dying project's unterminated last line, never hold it back"
+pass "poll: a file: window is whole lines at both ends, and only a stop flushes the last fragment"
+
+# --- (uu) discovery must never discover ITSELF ---------------------------------
+#
+# self_ancestry excluded this script and its PARENTS - a captain's terminal parked in the clone -
+# but never its own DESCENDANTS. Every discovery forks subshells (the proc_table stage, the awk
+# stage, the command substitutions feeding it) and they inherit the invoking cwd, so run from
+# inside a clone they sat in the process table as that project's processes while it was being read.
+# IGNORE_COMMS masked them by argv[0] (`bash`), but --all turns that filter off by design: `arm
+# --all` from inside a clone pinned three subshells that were dead a second later and, because the
+# pid list was not empty, SKIPPED the no-pids banner - so the captain was told stop detection was
+# on while the first poll convicted a project of a stop it had never even been running for.
+new_home selfdisc
+if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
+  out=$(cd "$HOME_DIR/projects/idle" && FM_HOME="$HOME_DIR" "$OBSERVE" list --all 2>/dev/null)
+  idle_row=$(printf '%s\n' "$out" | awk -F'\t' '$1 == "idle"')
+  assert_contains "$idle_row" "no" \
+    "(uu) discovery run from inside a clone must never report its own subshells as that project"
+  assert_not_contains "$idle_row" "fm-observe" \
+    "(uu) the script's own command line must never surface as a project's running process"
+
+  # ...and that silence is not vacuous blindness: with the filter off, a real app is still pinned,
+  # and pinned ALONE - the pid column is the app and nothing else.
+  ( cd "$HOME_DIR/projects/idle" && exec sleep 30 ) &
+  SELF_APP=$!
+  sleep 0.3
+  out=$(cd "$HOME_DIR/projects/idle" && FM_HOME="$HOME_DIR" "$OBSERVE" list --all 2>/dev/null)
+  kill "$SELF_APP" 2>/dev/null || true
+  wait "$SELF_APP" 2>/dev/null || true
+  idle_pids=$(printf '%s\n' "$out" | awk -F'\t' '$1 == "idle" { print $3 }')
+  [ "$idle_pids" = "$SELF_APP" ] \
+    || fail "(uu) --all must pin the real app and nothing else, got '$idle_pids' (app was $SELF_APP)"
+
+  # The banner is the half that matters: with nothing but its own subshells to find, arm --all must
+  # pin NO pid and say so loudly, rather than pin them and report stop detection as on.
+  out=$(cd "$HOME_DIR/projects/idle" && FM_HOME="$HOME_DIR" "$OBSERVE" arm idle --source "file:$LOG" --all 2>&1)
+  assert_contains "$out" "PROCESS-STOP DETECTION IS DISABLED" \
+    "(uu) arm --all that can find only its own subshells must say stop detection is off"
+  armed_pids=$(sed -n 's/^pids=//p' "$HOME_DIR/state/observe-idle/session")
+  [ -z "$armed_pids" ] \
+    || fail "(uu) arm must pin no pid at all rather than its own dead-on-arrival subshells, got '$armed_pids'"
+  pass "list: discovery excludes the script's own subshells, so --all can never pin them"
+fi

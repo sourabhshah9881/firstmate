@@ -43,9 +43,13 @@
 # would block by design.
 #
 # SOURCES:
-#   file:<path>   tail a log file by byte offset; survives truncation and rotation, and a
-#                 backlog past the byte cap is clipped to its newest WHOLE lines, so a
-#                 mid-line fragment is never triaged as a line (read_file_source)
+#   file:<path>   tail a log file by byte offset; survives truncation and rotation. The window
+#                 is WHOLE LINES at both ends, so a mid-line fragment is never triaged as a
+#                 line: a backlog past the byte cap loses its clipped leading fragment, and a
+#                 file the writer left mid-line holds its trailing fragment back for the next
+#                 poll to read as one completed line. The stop read is the exception - a dead
+#                 writer will never finish its last line, and that line is the traceback that
+#                 explains the death - so it flushes the fragment (read_file_source)
 #   cmd:<shell>   stdout of a bounded shell command is the recent log window; the cursor
 #                 is the whole PREVIOUS window, and the new lines are whatever follows the
 #                 two windows' overlap, so an overlapping window re-emits nothing whatever
@@ -276,10 +280,15 @@ now_epoch() { date +%s; }
 
 # --- process discovery ------------------------------------------------------
 #
-# Emits "pid<TAB>cwd<TAB>command" for every process whose cwd is readable. Uses
-# /proc where available (Linux/WSL) and falls back to lsof (macOS/BSD). Prints
-# nothing when neither is available, which reads as "nothing running" rather than
-# an error, so discovery degrades quietly.
+# Emits "pid<TAB>ppid<TAB>cwd<TAB>command" for every process. Uses /proc where available
+# (Linux/WSL) and falls back to lsof (macOS/BSD). Prints nothing when neither is available,
+# which reads as "nothing running" rather than an error, so discovery degrades quietly.
+#
+# A process whose cwd or argv cannot be read is still emitted, with that field empty. It can
+# never be a candidate (running_processes tests both), but it may be the missing LINK in some
+# other process's parent chain, and that chain is how a process is recognised as one of this
+# script's own (see the descendants exclusion in running_processes). Dropping the row would
+# break the chain and let the process at its far end read as a running app.
 
 self_ancestry() {  # pids of this script and its parents, never candidates
   local pid=$$ ppid
@@ -295,12 +304,26 @@ proc_table() {
   # Default IFS, stated rather than inherited: argv is joined below with "${args[*]}", whose
   # separator IS the first character of IFS.
   local IFS=$' \t\n'
-  local d pid cwd cmd arg args
+  local d pid ppid cwd cmd arg args stat
   if [ -d /proc ] && [ -r /proc/self/cwd ]; then
+    # `2>/dev/null` precedes every /proc redirect below, and must: bash applies redirections
+    # left to right, so a trailing one is not yet in place when the input redirect it was meant
+    # to silence fails. A pid that exits mid-scan - the common case, this walks the whole process
+    # table - would otherwise print a "No such file or directory" line straight to the watcher's
+    # stderr on every discovery.
     for d in /proc/[0-9]*; do
       pid=${d#/proc/}
-      cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
-      [ -n "$cwd" ] || continue
+      # The parent, straight out of /proc/<pid>/stat, forklessly. Its comm field is
+      # parenthesised and may itself contain spaces and parens, so the fields are taken from
+      # after the LAST ')': what follows is "<state> <ppid> ...".
+      ppid=''
+      if read -r stat 2>/dev/null < "$d/stat"; then
+        stat=${stat##*') '}
+        stat=${stat#* }
+        ppid=${stat%% *}
+      fi
+      case "$ppid" in ''|*[!0-9]*) ppid='' ;; esac
+      cwd=$(readlink "$d/cwd" 2>/dev/null) || cwd=''
       # argv is read with bash's own NUL-delimited read rather than a `tr | sed` pipeline: this
       # runs once per process on EVERY discovery, and discovery runs inside a watcher check under
       # FM_CHECK_TIMEOUT, so a pipeline here cost two forks per process - thousands of forks per
@@ -309,13 +332,12 @@ proc_table() {
       args=()
       while IFS= read -r -d '' arg || [ -n "$arg" ]; do
         [ -n "$arg" ] && args+=("$arg")
-      done < "$d/cmdline" 2>/dev/null
+      done 2>/dev/null < "$d/cmdline"
       cmd=''
       [ "${#args[@]}" -gt 0 ] && cmd="${args[*]}"
       # A kernel thread or a zombie has an empty argv; comm is all it has left.
-      [ -n "$cmd" ] || read -r cmd < "$d/comm" 2>/dev/null || cmd=''
-      [ -n "$cmd" ] || continue
-      printf '%s\t%s\t%s\n' "$pid" "$cwd" "$cmd"
+      [ -n "$cmd" ] || read -r cmd 2>/dev/null < "$d/comm" || cmd=''
+      printf '%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$cwd" "$cmd"
     done
     return 0
   fi
@@ -324,9 +346,18 @@ proc_table() {
     /^p/ { pid = substr($0, 2); next }
     /^n/ { if (pid != "") printf "%s\t%s\n", pid, substr($0, 2) }
   ' | while IFS=$'\t' read -r pid cwd; do
-    cmd=$(ps -o args= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//')
-    [ -n "$cmd" ] || continue
-    printf '%s\t%s\t%s\n' "$pid" "$cwd" "$cmd"
+    # One ps per process, for the parent and the argv together: the parent is not enrichment
+    # here, it is what keeps this script's own subshells out of its own results.
+    stat=$(ps -o ppid=,args= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//')
+    [ -n "$stat" ] || continue
+    stat=${stat#"${stat%%[![:space:]]*}"}
+    case "$stat" in
+      *[[:space:]]*) ppid=${stat%%[[:space:]]*}; cmd=${stat#*[[:space:]]} ;;
+      *) ppid=$stat; cmd='' ;;
+    esac
+    cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    case "$ppid" in ''|*[!0-9]*) ppid='' ;; esac
+    printf '%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$cwd" "$cmd"
   done
 }
 
@@ -359,12 +390,23 @@ port_table() {
 
 # Emits "project<TAB>pid<TAB>ports<TAB>command" for every live project process.
 #
-# The cwd-to-project match, the self-ancestry exclusion, the ignore filter and the port join are
-# ONE awk pass over the process table, not a shell loop. In a shell loop each of them cost a fork
-# per process - a command substitution to match the cwd alone - and this runs inside a watcher
-# check bounded by FM_CHECK_TIMEOUT, on every poll for a project whose processes have respawned
-# and on every poll for the whole missing-grace window. Thousands of forks per call would stall
-# the very poll loop the observation session sped up.
+# The cwd-to-project match, the self exclusion, the ignore filter and the port join are ONE awk
+# pass over the process table, not a shell loop. In a shell loop each of them cost a fork per
+# process - a command substitution to match the cwd alone - and this runs inside a watcher check
+# bounded by FM_CHECK_TIMEOUT, on every poll for a project whose processes have respawned and on
+# every poll for the whole missing-grace window. Thousands of forks per call would stall the very
+# poll loop the observation session sped up.
+#
+# This script must never discover ITSELF. Its own ancestors are excluded because a captain runs it
+# from a terminal that is plausibly cd'd into the very clone being observed. Its own DESCENDANTS
+# are excluded because they inherit that same cwd: every discovery forks subshells (the proc_table
+# stage, this awk stage, the command substitutions feeding it), and they sit in the process table
+# while it is being read. On the default path IGNORE_COMMS masked them (their argv[0] is `bash`),
+# but `--all` turns that filter off by design - and then `arm --all` run from inside the clone
+# pinned three subshells that were dead a second later, skipped the no-pids banner because the pid
+# list was not empty, and had the first poll convict a live project of stopping. Ancestors need a
+# walk UP from this script (self_ancestry), descendants a walk up from each candidate until the
+# chain reaches this script, so both directions are closed and no invocation can find itself.
 #
 # Everything awk needs is handed over through the ENVIRONMENT, never `-v`: -v processes backslash
 # escapes, and IGNORE_COMMS contains `\.`, so -v would quietly hand awk a different regex than the
@@ -372,7 +414,7 @@ port_table() {
 running_processes() {  # [--all]
   local all=${1:-}
   proc_table | FM_OBS_PROJECTS="$PROJECTS" FM_OBS_IGNORE="$IGNORE_COMMS" \
-    FM_OBS_INTERP="$INTERPRETER_COMMS" FM_OBS_ALL="$all" \
+    FM_OBS_INTERP="$INTERPRETER_COMMS" FM_OBS_ALL="$all" FM_OBS_SELF="$$" \
     FM_OBS_ANCESTRY="$(self_ancestry)" FM_OBS_PORTS="$(port_table)" \
     awk -F'\t' '
     function base(s) {
@@ -412,8 +454,24 @@ running_processes() {  # [--all]
       for (i = 2; i <= n; i++) out = out "," a[i]
       return out
     }
+    # True for this script and anything it forked, however deep. The chain is walked with a hop
+    # cap so a truncated or recycled ppid that pointed back into its own chain could only cost a
+    # bounded walk, never hang the watcher check this runs inside. A chain that runs out - the
+    # parent exited and was not in the table - is NOT this scripts, so the process is kept: a
+    # missing link must lose the process nothing, it must only fail to exclude it.
+    function is_self(pid,   p, hops) {
+      p = pid
+      for (hops = 0; hops < 64; hops++) {
+        if (p == "" || p == "0" || p == "1") return 0
+        if (p == self) return 1
+        if (!(p in parent)) return 0
+        p = parent[p]
+      }
+      return 0
+    }
     BEGIN {
       all = ENVIRON["FM_OBS_ALL"]
+      self = ENVIRON["FM_OBS_SELF"] ""
       ignore_re = "^(" ENVIRON["FM_OBS_IGNORE"] ")$"
       interp_re = "^(" ENVIRON["FM_OBS_INTERP"] ")$"
       prefix = ENVIRON["FM_OBS_PROJECTS"] "/"
@@ -429,18 +487,30 @@ running_processes() {  # [--all]
         ports[p[1]] = (p[1] in ports) ? ports[p[1]] "," p[2] : p[2]
       }
     }
+    # Two passes, because a candidates parent can appear anywhere in the table - after it, or
+    # among the rows that carry no cwd at all. The whole parent map must therefore be built
+    # before any candidate is judged.
     {
-      pid = $1; cwd = $2; cmd = $3
-      if (pid == "" || cmd == "") next
+      pid = $1 ""; ppid = $2 ""; cwd = $3; cmd = $4
+      if (pid == "") next
+      if (ppid != "") parent[pid] = ppid
+      if (cmd == "") next
       if (substr(cwd, 1, plen) != prefix) next
       proj = substr(cwd, plen + 1)
       sub(/\/.*$/, "", proj)
       if (proj == "") next
-      if (pid in anc) next
-      if (all != "--all" && tolower(subject(cmd)) ~ ignore_re) next
-      out = (pid in ports) ? join_ports(ports[pid]) : "-"
-      if (out == "") out = "-"
-      printf "%s\t%s\t%s\t%s\n", proj, pid, out, cmd
+      c_pid[++c] = pid; c_proj[c] = proj; c_cmd[c] = cmd
+    }
+    END {
+      for (i = 1; i <= c; i++) {
+        pid = c_pid[i]
+        if (pid in anc) continue
+        if (is_self(pid)) continue
+        if (all != "--all" && tolower(subject(c_cmd[i])) ~ ignore_re) continue
+        out = (pid in ports) ? join_ports(ports[pid]) : "-"
+        if (out == "") out = "-"
+        printf "%s\t%s\t%s\t%s\n", c_proj[i], pid, out, c_cmd[i]
+      }
     }'
 }
 
@@ -873,19 +943,34 @@ run_source_cmd() {  # <shell command> -> stdout
 # rotated, so the cursor resets to 0 rather than reading garbage. A huge backlog is
 # clipped to the last MAX_BYTES so one burst cannot blow up the payload.
 #
-# That clip lands on an arbitrary BYTE, so the window it opens starts mid-line. The clip is
-# therefore on whole lines, exactly as a cmd: window is (see clip_window): the leading
-# fragment is dropped rather than triaged, because a fragment is indistinguishable from a
-# real line downstream - it can match the anomaly pattern on a truncation artifact, hide an
-# anomaly whose head was cut off, and enter the suppression ledger under a key no later full
-# copy of that line can ever match. The cursor still advances past the whole read, so the
-# fragment is dropped once, not re-read forever.
+# The window is whole lines at BOTH ends, exactly as a cmd: window is (see clip_window),
+# because a mid-line fragment is indistinguishable from a real line downstream: it can match the
+# anomaly pattern on a truncation artifact, hide an anomaly whose head was cut off, and enter the
+# suppression ledger under a key no later full copy of that line can ever match.
+#
+#   HEAD: the MAX_BYTES clip lands on an arbitrary byte, so the leading fragment is DROPPED. It
+#   is the middle of a line whose head is already past the byte cap and gone for good, so there
+#   is nothing to wait for; the cursor advances past it and it is dropped once, not forever.
+#
+#   TAIL: the file simply ends mid-line, because the writer is mid-write. This is the STEADY
+#   STATE, not a race: a project logging through a block-buffered redirect (`python bot.py >
+#   bot.log`, the commonest file: setup) flushes on buffer boundaries, so a line is split on
+#   essentially every poll. Consuming that fragment silently destroyed the line: `position 3 o`
+#   read and dropped this poll, `f 2 - LIMIT BREACHED` next poll, and the constraint breach this
+#   observer exists to catch matched neither. So the trailing fragment is HELD BACK - emitted by
+#   nothing, and left uncommitted by staging the cursor at the last newline - and the next poll
+#   reads the completed line whole.
+#
+# --final is the one exception, and it is why the flag exists at all: a stopped project will
+# never terminate its last line, and that unterminated line is the traceback that explains the
+# death - the single most valuable thing this observer can capture. Holding it back would wait
+# forever for a newline no living writer is left to write, so the stop read flushes it.
 #
 # The new offset is staged in cursor.next, never written straight to cursor: reading a line
 # must not CONSUME it, because the poll can still die before the wake that carries it is out
 # (see WAKE DURABILITY in the header). commit_cursor promotes it once the wake is delivered.
-read_file_source() {  # <path> <session-dir>
-  local path=$1 sdir=$2 offset size start
+read_file_source() {  # <path> <session-dir> [--final]
+  local path=$1 sdir=$2 final=${3:-} offset size start window frag held=0
   rm -f "$sdir/cursor.next"
   [ -f "$path" ] || return 1
   offset=$(cat "$sdir/cursor" 2>/dev/null || printf '0')
@@ -897,13 +982,30 @@ read_file_source() {  # <path> <session-dir>
     start=$((size - MAX_BYTES))
   fi
   if [ "$size" -gt "$start" ]; then
+    # The sentinel byte survives the command substitution's trailing-newline stripping, so the
+    # window is the file's bytes exactly - including whether it ends on a line boundary, which
+    # is the whole question below.
+    window=$(tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES"; printf 'x')
+    window=${window%x}
     if [ "$start" -ne "$offset" ]; then
-      tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES" | tail -n +2
-    else
-      tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES"
+      case "$window" in
+        *$'\n'*) window=${window#*$'\n'} ;;
+        *) window='' ;;
+      esac
     fi
+    if [ "$final" != "--final" ]; then
+      frag=${window##*$'\n'}
+      if [ -n "$frag" ]; then
+        window=${window%"$frag"}
+        # Byte count, not character count: the cursor is a byte offset, and ${#frag} would
+        # measure a multi-byte log line in characters and leave the cursor short of the line
+        # it just held back.
+        held=$(printf '%s' "$frag" | wc -c | tr -d ' ')
+      fi
+    fi
+    printf '%s' "$window"
   fi
-  printf '%s\n' "$size" > "$sdir/cursor.next"
+  printf '%s\n' "$((size - held))" > "$sdir/cursor.next"
   return 0
 }
 
@@ -1171,7 +1273,7 @@ cmd_poll() {
   local sdir sfile source anomaly event ignore silence maxlines pids match_re
   local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
   local payload rel ts parts summary quiet_for n_matched keyed shown_keys live gone=0 unreachable=0
-  local missing_since missing_for=0
+  local missing_since missing_for=0 final_read=''
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -1279,8 +1381,13 @@ cmd_poll() {
     exit 0
   fi
 
+  # The stop read is FINAL: nothing will ever terminate this project's last log line, so a
+  # trailing fragment that a healthy poll rightly holds back for the next one - there is no next
+  # one - is flushed here instead, or the traceback that explains the death is thrown away.
+  final_read=''
+  [ "$gone" -eq 1 ] && final_read='--final'
   case "$source" in
-    file:*) new=$(read_file_source "${source#file:}" "$sdir") || unreachable=1 ;;
+    file:*) new=$(read_file_source "${source#file:}" "$sdir" "$final_read") || unreachable=1 ;;
     cmd:*)  new=$(read_cmd_source "${source#cmd:}" "$sdir") || unreachable=1 ;;
     *) exit 0 ;;
   esac
