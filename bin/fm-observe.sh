@@ -85,6 +85,15 @@
 # log window, then the session releases itself. The rescan runs only on the rare
 # all-pids-dead path, so the steady-state poll pays nothing for it.
 #
+# All of that rests on arm having pinned at least one pid, and discovery is a filter, so it can
+# come up empty on a project that is running (its entrypoint reads as a shell or an agent tool).
+# A session with no pinned pid has stop detection OFF - any_pid_alive treats an empty list as
+# "liveness is not our signal" - so arm says so in a banner nobody can miss, `status` keeps
+# saying it for the session's whole life, and `arm --all` is the escape hatch that pins the pids
+# `list --all` can see. The rule --all selects is RECORDED in the session, because arm and the
+# poll must answer "is this project running" identically: a poll re-discovering under a stricter
+# rule than arm pinned with would find nothing and convict a live project of stopping.
+#
 # That self-release is ORDERED so a poll killed inside it leaves a state the next poll finishes:
 # the wake is printed first (nothing else could recover it - releasing the shim first would take
 # away the poll that would re-report the stop), then the obligations are given back (the
@@ -187,6 +196,18 @@ DEFAULT_ANOMALY='error|exception|traceback|fatal|panic|critical|unhandled|refuse
 # exactly the evidence being looked for.
 IGNORE_COMMS='bash|sh|zsh|dash|fish|ksh|csh|tcsh|tmux|zellij|screen|git|ssh|vim|nvim|emacs|nano|less|more|man|watch|tail|cat|claude|codex|opencode|grok|pi|treehouse|no-mistakes|tasks-axi|gh|gh-axi|lavish-axi|chrome-devtools-axi|shellcheck|fm-[a-z-]*\.sh'
 
+# Interpreters that REPLACE the script's name in argv[0] with their own. A `#!/usr/bin/env node`
+# script - which is what gh-axi, tasks-axi, lavish-axi and chrome-devtools-axi all are - is exec'd
+# by the kernel as `node /path/to/gh-axi`, so its argv[0] basename is `node`, and `node` is
+# deliberately NOT in IGNORE_COMMS because `node server.js` is exactly the evidence being looked
+# for. Testing argv[0] alone therefore made every node-based entry above unmatchable: firstmate
+# running `gh-axi pr list` inside a clone read as that project RUNNING, and arming on it pinned a
+# pid that was gone seconds later, so the poll declared a false stop and irreversibly released the
+# session for a project that was never up. So when argv[0] is one of these, the filter is applied
+# to the SCRIPT it is running instead (the first argument that is not a flag). Safe by
+# construction: a genuine `node server.js` yields `server.js`, which is in no ignore list.
+INTERPRETER_COMMS='node|nodejs|bun|deno'
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -198,6 +219,12 @@ Usage:
   fm-observe.sh arm <project> --source <spec> [options]
       Arm an observation session and write state/observe-<project>.check.sh.
       --source file:<path> | cmd:<shell command>   (required)
+      --all              pin the project's pids without the shell/editor/agent command
+                         filter, exactly as `list --all` sees them. Recorded in the
+                         session, so the poll re-discovers under the same rule. Use it
+                         when `list` says the project is not running but `list --all`
+                         shows it - otherwise no pid is pinned and a process stop can
+                         never be detected (arm says so loudly, and status keeps saying it)
       --anomaly <ere>    lines that mean something broke
                          (default: error|exception|traceback|fatal|panic|...)
       --event <ere>      lines whose behavior firstmate must judge against the
@@ -232,7 +259,8 @@ Usage:
 
   fm-observe.sh status [<project>]
       Show sessions, their state (armed, or released after the project stopped),
-      their source, and pending finding payloads.
+      their source, whether process-stop detection is on for them, and pending
+      finding payloads.
 
   fm-observe.sh stop <project>
       Disarm: remove the check shim and the session's runtime state, and release
@@ -264,14 +292,28 @@ self_ancestry() {  # pids of this script and its parents, never candidates
 }
 
 proc_table() {
-  local d pid cwd cmd
+  # Default IFS, stated rather than inherited: argv is joined below with "${args[*]}", whose
+  # separator IS the first character of IFS.
+  local IFS=$' \t\n'
+  local d pid cwd cmd arg args
   if [ -d /proc ] && [ -r /proc/self/cwd ]; then
     for d in /proc/[0-9]*; do
       pid=${d#/proc/}
       cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
       [ -n "$cwd" ] || continue
-      cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//')
-      [ -n "$cmd" ] || cmd=$(tr -d '\n' < "$d/comm" 2>/dev/null)
+      # argv is read with bash's own NUL-delimited read rather than a `tr | sed` pipeline: this
+      # runs once per process on EVERY discovery, and discovery runs inside a watcher check under
+      # FM_CHECK_TIMEOUT, so a pipeline here cost two forks per process - thousands of forks per
+      # call on a busy host - to produce a string bash can build for free. The `|| [ -n "$arg" ]`
+      # keeps a final argument the kernel did not NUL-terminate.
+      args=()
+      while IFS= read -r -d '' arg || [ -n "$arg" ]; do
+        [ -n "$arg" ] && args+=("$arg")
+      done < "$d/cmdline" 2>/dev/null
+      cmd=''
+      [ "${#args[@]}" -gt 0 ] && cmd="${args[*]}"
+      # A kernel thread or a zombie has an empty argv; comm is all it has left.
+      [ -n "$cmd" ] || read -r cmd < "$d/comm" 2>/dev/null || cmd=''
       [ -n "$cmd" ] || continue
       printf '%s\t%s\t%s\n' "$pid" "$cwd" "$cmd"
     done
@@ -315,51 +357,110 @@ port_table() {
     }'
 }
 
-project_of_cwd() {  # <cwd> -> project name, or empty when not under projects/
-  local cwd=$1 rest
-  case "$cwd" in
-    "$PROJECTS"/*) rest=${cwd#"$PROJECTS"/}; printf '%s\n' "${rest%%/*}" ;;
-    *) : ;;
-  esac
-}
-
-is_ignored_comm() {  # <command line> -> 0 when it is not evidence of a running app
-  local cmd=$1 argv0 base
-  argv0=${cmd%% *}
-  base=${argv0##*/}
-  # A login shell sets argv[0] to "-zsh"/"-bash". Without stripping that dash, a captain's
-  # own terminal sitting in a clone reads as a running app, which is how this filter is
-  # most likely to lie.
-  base=${base#-}
-  printf '%s' "$base" | grep -Eqi "^($IGNORE_COMMS)$"
-}
-
 # Emits "project<TAB>pid<TAB>ports<TAB>command" for every live project process.
+#
+# The cwd-to-project match, the self-ancestry exclusion, the ignore filter and the port join are
+# ONE awk pass over the process table, not a shell loop. In a shell loop each of them cost a fork
+# per process - a command substitution to match the cwd alone - and this runs inside a watcher
+# check bounded by FM_CHECK_TIMEOUT, on every poll for a project whose processes have respawned
+# and on every poll for the whole missing-grace window. Thousands of forks per call would stall
+# the very poll loop the observation session sped up.
+#
+# Everything awk needs is handed over through the ENVIRONMENT, never `-v`: -v processes backslash
+# escapes, and IGNORE_COMMS contains `\.`, so -v would quietly hand awk a different regex than the
+# one written above.
 running_processes() {  # [--all]
   local all=${1:-}
-  local ancestry ports_all pid cwd cmd proj ports
-  ancestry=$(self_ancestry)
-  ports_all=$(port_table)
-  while IFS=$'\t' read -r pid cwd cmd; do
-    [ -n "$pid" ] || continue
-    proj=$(project_of_cwd "$cwd")
-    [ -n "$proj" ] || continue
-    printf '%s\n' "$ancestry" | grep -qx "$pid" && continue
-    if [ "$all" != "--all" ] && is_ignored_comm "$cmd"; then
-      continue
-    fi
-    ports=$(printf '%s\n' "$ports_all" | awk -F'\t' -v p="$pid" '$1 == p { print $2 }' | sort -un | paste -sd, - 2>/dev/null)
-    [ -n "$ports" ] || ports='-'
-    printf '%s\t%s\t%s\t%s\n' "$proj" "$pid" "$ports" "$cmd"
-  done < <(proc_table)
+  proc_table | FM_OBS_PROJECTS="$PROJECTS" FM_OBS_IGNORE="$IGNORE_COMMS" \
+    FM_OBS_INTERP="$INTERPRETER_COMMS" FM_OBS_ALL="$all" \
+    FM_OBS_ANCESTRY="$(self_ancestry)" FM_OBS_PORTS="$(port_table)" \
+    awk -F'\t' '
+    function base(s) {
+      sub(/^.*\//, "", s)
+      # A login shell sets argv[0] to "-zsh"/"-bash". Without stripping that dash, a captains
+      # own terminal sitting in a clone reads as a running app, which is how this filter is most
+      # likely to lie.
+      sub(/^-/, "", s)
+      return s
+    }
+    # The command the ignore filter must judge: argv[0], unless argv[0] is an interpreter that
+    # took the place of the script name there (see INTERPRETER_COMMS), in which case it is the
+    # script - the first argument that is not a flag, so `node --enable-source-maps /path/gh-axi`
+    # is still recognised as gh-axi.
+    function subject(cmd,   n, a, i, b) {
+      n = split(cmd, a, /[ \t]+/)
+      if (n == 0) return ""
+      b = base(a[1])
+      if (tolower(b) ~ interp_re) {
+        for (i = 2; i <= n; i++) {
+          if (substr(a[i], 1, 1) == "-") continue
+          return base(a[i])
+        }
+      }
+      return b
+    }
+    # Ports are enrichment, never the test, but they are still reported smallest-first and
+    # without repeats, exactly as the `sort -un` this replaced did.
+    function join_ports(s,   n, a, i, j, t, out) {
+      n = split(s, a, ",")
+      for (i = 2; i <= n; i++) {
+        t = a[i]; j = i - 1
+        while (j >= 1 && a[j] + 0 > t + 0) { a[j + 1] = a[j]; j-- }
+        a[j + 1] = t
+      }
+      out = a[1]
+      for (i = 2; i <= n; i++) out = out "," a[i]
+      return out
+    }
+    BEGIN {
+      all = ENVIRON["FM_OBS_ALL"]
+      ignore_re = "^(" ENVIRON["FM_OBS_IGNORE"] ")$"
+      interp_re = "^(" ENVIRON["FM_OBS_INTERP"] ")$"
+      prefix = ENVIRON["FM_OBS_PROJECTS"] "/"
+      plen = length(prefix)
+      n = split(ENVIRON["FM_OBS_ANCESTRY"], a, "\n")
+      for (i = 1; i <= n; i++) if (a[i] != "") anc[a[i]] = 1
+      n = split(ENVIRON["FM_OBS_PORTS"], a, "\n")
+      for (i = 1; i <= n; i++) {
+        if (split(a[i], p, "\t") != 2 || p[1] == "" || p[2] == "") continue
+        key = p[1] SUBSEP p[2]
+        if (key in seenport) continue
+        seenport[key] = 1
+        ports[p[1]] = (p[1] in ports) ? ports[p[1]] "," p[2] : p[2]
+      }
+    }
+    {
+      pid = $1; cwd = $2; cmd = $3
+      if (pid == "" || cmd == "") next
+      if (substr(cwd, 1, plen) != prefix) next
+      proj = substr(cwd, plen + 1)
+      sub(/\/.*$/, "", proj)
+      if (proj == "") next
+      if (pid in anc) next
+      if (all != "--all" && tolower(subject(cmd)) ~ ignore_re) next
+      out = (pid in ports) ? join_ports(ports[pid]) : "-"
+      if (out == "") out = "-"
+      printf "%s\t%s\t%s\t%s\n", proj, pid, out, cmd
+    }'
 }
 
 # The pids of a project's live processes, from the one generic discovery above. Arm records
 # them, and the poll re-runs this before it may declare a project stopped, so both answer
 # "is this project running" the same way and neither carries its own copy of the rule.
-discover_project_pids() {  # <project> -> space-separated pids, empty when nothing is running
-  local proj=$1
-  running_processes | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -
+#
+# That is exactly why --all is PERSISTED into the session record rather than being an arm-time
+# convenience: a session armed with the ignore filter off must be POLLED with it off too, or the
+# poll would answer the question differently than arm did - it would re-discover nothing, stamp
+# the project missing, and declare a stop on a project arm could plainly see.
+discover_project_pids() {  # <project> [--all] -> space-separated pids, empty when nothing is running
+  local proj=$1 all=${2:-}
+  running_processes "$all" | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -
+}
+
+# The discovery rule this session was armed under, as the flag running_processes takes.
+session_all_flag() {  # <session-file>
+  [ "$(session_get "$1" all)" = "1" ] && printf -- '--all\n'
+  return 0
 }
 
 cmd_list() {
@@ -524,7 +625,7 @@ assert_valid_ere() {  # <flag> <ere>
 
 cmd_arm() {
   local proj='' source='' anomaly=$DEFAULT_ANOMALY event='' ignore='' silence=0 maxlines=200 from_start=''
-  local cadence=$DEFAULT_CADENCE
+  local cadence=$DEFAULT_CADENCE all=''
   local sdir sfile shim pids
 
   proj=${1:-}
@@ -551,6 +652,7 @@ cmd_arm() {
         shift 2
         ;;
       --from-start) from_start=1; shift ;;
+      --all) all=--all; shift ;;
       *) die "unknown arm option: $1" ;;
     esac
   done
@@ -590,7 +692,7 @@ cmd_arm() {
   shim=$(shim_file "$proj")
   mkdir -p "$sdir/pending" "$DATA/observe-$proj" || die "cannot create session state under $sdir"
 
-  pids=$(discover_project_pids "$proj")
+  pids=$(discover_project_pids "$proj" "$all")
 
   {
     printf 'project=%s\n' "$proj"
@@ -602,6 +704,9 @@ cmd_arm() {
     printf 'silence=%s\n' "$silence"
     printf 'cadence=%s\n' "$cadence"
     printf 'maxlines=%s\n' "$maxlines"
+    # The discovery rule, not just its result: the poll re-discovers under exactly the rule arm
+    # pinned these pids with (see discover_project_pids).
+    [ "$all" = "--all" ] && printf 'all=1\n'
     printf 'pids=%s\n' "$pids"
     printf 'armed=%s\n' "$(now_epoch)"
   } > "$sfile"
@@ -645,13 +750,37 @@ EOF
   printf 'armed: %s watched via %s; the watcher polls state/observe-%s.check.sh every %ss and wakes only on findings\n' \
     "$proj" "$source" "$proj" "$cadence"
 
-  # Process-stop detection is only as good as the pids discovery found. A project started
-  # through a wrapper, running in a container, or on a host with neither /proc nor lsof
-  # yields none - and then a stopped project can never be reported. Say so, rather than
-  # letting the captain believe a finding kind is armed when it is not.
+  # Process-stop detection is only as good as the pids discovery found: any_pid_alive treats an
+  # empty pid list as "liveness is not our signal", so a session armed with none can never report
+  # that its project died. A watchdog that quietly stops watching is the exact failure this skill
+  # exists to prevent, so the degraded state is stated LOUDLY here - and, because arm output is
+  # transient and the session outlives it, `status` carries the same fact for the session's whole
+  # life. Arming still proceeds: log findings, unreachable sources and silence all still fire, and
+  # they are most of the value.
   if [ -z "$pids" ]; then
-    printf 'warning: no live process found under projects/%s, so a process stop cannot be detected for this session; log findings, unreachable sources, and silence still fire. Start the project, then re-arm to pick up its pids.\n' \
-      "$proj" >&2
+    {
+      printf '\n'
+      printf '!! ============================================================================ !!\n'
+      printf '!! PROCESS-STOP DETECTION IS DISABLED FOR THIS SESSION                          !!\n'
+      printf '!! ============================================================================ !!\n'
+      printf '!! No live process was found under projects/%s, so no pid could be pinned,\n' "$proj"
+      printf '!! and a process stop cannot be detected: if the project dies, this session will\n'
+      printf '!! stay silent about it. Log findings, an unreachable source, and silence still\n'
+      printf '!! fire as normal.\n'
+      if [ "$all" = "--all" ]; then
+        printf '!!\n'
+        printf '!! Discovery already ran with --all, so the ignore filter is not what hid it.\n'
+        printf '!! The project is most likely not running, or runs where its cwd is not visible\n'
+        printf '!! (a container, or a host with neither /proc nor lsof). Start it, then re-arm.\n'
+      else
+        printf '!!\n'
+        printf '!! REMEDY: if the project IS running, its entrypoint command is being read as a\n'
+        printf '!! shell, editor or agent tool and filtered out - fm-observe.sh list --all shows\n'
+        printf '!! what the filter hid. Re-arm with --all to pin it anyway. Otherwise start the\n'
+        printf '!! project, then re-arm.\n'
+      fi
+      printf '!! ============================================================================ !!\n'
+    } >&2
   fi
 }
 
@@ -1104,7 +1233,10 @@ cmd_poll() {
   # before the stop is declared, and any poll that re-discovers it in the meantime clears the
   # suspicion. release_session is irreversible, so the grace window is what makes it safe.
   if ! any_pid_alive "$pids"; then
-    live=$(discover_project_pids "$proj")
+    # Under the SAME discovery rule arm pinned these pids with, never a fresh default: a session
+    # armed with --all that re-discovered with the ignore filter back on would find nothing, and
+    # would convict a project it can plainly see of having stopped.
+    live=$(discover_project_pids "$proj" "$(session_all_flag "$sfile")")
     if [ -n "$live" ]; then
       session_set "$sfile" pids "$live"
       pids=$live
@@ -1366,7 +1498,7 @@ prune_pending() {  # <session-dir>
 # --- status / stop ----------------------------------------------------------
 
 cmd_status() {
-  local want=${1:-} sfile proj source pending armed cadence state found=0
+  local want=${1:-} sfile proj source pending armed cadence state pids npids stopdet found=0
   [ -n "$want" ] && { want=$(require_project_name "$want") || exit 1; }
   for sfile in "$STATE"/observe-*/session; do
     [ -f "$sfile" ] || continue
@@ -1381,9 +1513,20 @@ cmd_status() {
     # longer polls, no longer holds the fleet cadence, and no longer demands a watcher.
     state=armed
     [ -e "$(dirname "$sfile")/released" ] && state='released (process stopped; re-arm to resume)'
+    # A session that pinned no pid can never report that its project died (see the arm banner),
+    # and arm's warning scrolls away while the session lives on. So the degraded state is a
+    # standing field here, not a one-off message: a watchdog that has stopped watching must be
+    # visible in the one command that says what is being watched.
+    pids=$(session_get "$sfile" pids)
+    if [ -n "$pids" ]; then
+      npids=$(printf '%s\n' "$pids" | wc -w | tr -d ' ')
+      stopdet="on ($npids pid$([ "$npids" = 1 ] || printf 's'))"
+    else
+      stopdet='DISABLED (no pid pinned; re-arm, with --all if the process is being filtered out)'
+    fi
     pending=$(find "$(dirname "$sfile")/pending" -type f 2>/dev/null | grep -c '' || true)
-    printf '%s\tstate=%s\tsource=%s\tcadence=%ss\tarmed=%s\tpending=%s\n' \
-      "$proj" "$state" "$source" "$cadence" "$armed" "$pending"
+    printf '%s\tstate=%s\tsource=%s\tcadence=%ss\tstop-detection=%s\tarmed=%s\tpending=%s\n' \
+      "$proj" "$state" "$source" "$cadence" "$stopdet" "$armed" "$pending"
   done
   [ "$found" -eq 1 ] || printf 'no observation sessions armed\n'
 }

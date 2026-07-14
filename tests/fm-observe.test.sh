@@ -105,6 +105,17 @@
 #           (qq) a shim whose session dir vanished out-of-band SELF-CLEANS. Exiting silently left
 #                the watcher calling a permanently dead check every sweep and the whole fleet on
 #                a fast cadence no `status` could name and no `stop` was ever run to reconcile
+#   list     (rr) a node-based tool is judged by the SCRIPT it runs, not by argv[0]. gh-axi and
+#                its siblings are `#!/usr/bin/env node` scripts, so the kernel puts `node` in
+#                argv[0] - an app runner the filter must not ignore - and every node-based entry
+#                in the ignore list was unmatchable: `gh-axi pr list` inside a clone read as that
+#                project RUNNING, and arming on it pinned a pid that vanished seconds later, so
+#                the poll declared a false stop and released the session for a project never up
+#   arm      (ss) --all pins what the filter hid, and the rule is RECORDED: arm and the poll must
+#                answer "is this project running" the same way, or a poll re-discovering under a
+#                stricter rule than arm used convicts a live project of having stopped. And a
+#                session that pinned NO pid is loudly degraded (q) rather than quietly blind -
+#                a watchdog that has stopped watching must never be silent about it
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -183,6 +194,48 @@ if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
   idle_row=$(printf '%s\n' "$out" | awk -F'\t' '$1 == "idle"')
   assert_contains "$idle_row" "no" "(b) firstmate's own tooling in a clone must not read as a running project"
   pass "list: firstmate's own tooling running in a clone is not a running project"
+
+  # (rr) Most of that toolbelt - gh-axi, tasks-axi, lavish-axi, chrome-devtools-axi - is a
+  # `#!/usr/bin/env node` script, and the kernel puts the INTERPRETER in argv[0]: the process
+  # reads as `node /path/to/gh-axi`. An argv[0]-only filter therefore never matched any of them
+  # (`node` is deliberately an app runner), so `gh-axi pr list` run inside a clone reported that
+  # project as RUNNING. Arming on it pinned a pid that was gone seconds later, and the poll then
+  # declared a false stop and irreversibly released the session for a project that was never up.
+  HOLD="$HOME_DIR/hold.fifo"
+  mkfifo "$HOLD"
+  # Blocks on opening the fifo, so the process stays alive with the argv we gave it and spawns
+  # no child of its own to muddy discovery.
+  printf '#!/usr/bin/env bash\nread -r _ < %s\n' "$HOLD" > "$HOME_DIR/gh-axi"
+  cp "$HOME_DIR/gh-axi" "$HOME_DIR/server.js"
+  chmod +x "$HOME_DIR/gh-axi" "$HOME_DIR/server.js"
+
+  ( cd "$HOME_DIR/projects/idle" && exec -a node bash "$HOME_DIR/gh-axi" ) &
+  NODE_TOOL_PID=$!
+  sleep 0.3
+  out=$(observe list)
+  kill "$NODE_TOOL_PID" 2>/dev/null || true
+  wait "$NODE_TOOL_PID" 2>/dev/null || true
+
+  idle_row=$(printf '%s\n' "$out" | awk -F'\t' '$1 == "idle"')
+  assert_contains "$idle_row" "no" \
+    "(rr) a node-based toolbelt CLI (argv[0] is 'node') in a clone must not read as a running project"
+  pass "list: a node-based firstmate tool is recognised by its script, not by argv[0]"
+
+  # The other half of that rule, and the reason it is safe: an app genuinely run BY node is
+  # exactly the evidence being looked for, and must still read as running.
+  ( cd "$HOME_DIR/projects/app" && exec -a node bash "$HOME_DIR/server.js" ) &
+  NODE_APP_PID=$!
+  sleep 0.3
+  out=$(observe list)
+  kill "$NODE_APP_PID" 2>/dev/null || true
+  wait "$NODE_APP_PID" 2>/dev/null || true
+  rm -f "$HOLD"
+
+  app_row=$(printf '%s\n' "$out" | awk -F'\t' '$1 == "app"')
+  assert_contains "$app_row" "yes" \
+    "(rr) a genuine 'node server.js' must still read as running - the script is what is judged"
+  assert_contains "$app_row" "$NODE_APP_PID" "(rr) the node app's pid must be reported"
+  pass "list: a genuine node app still reads as running, so the interpreter rule cannot blind discovery"
 else
   pass "list: skipped (no /proc and no lsof on this host)"
 fi
@@ -367,19 +420,82 @@ observe arm app --source "file:$LOG" --cadence abc >/dev/null 2>&1 \
 observe arm app --source "file:$LOG" --cadence 0 >/dev/null 2>&1 \
   && fail "(p) arm must refuse a zero --cadence"
 
-# --- (q) no discoverable pid must warn --------------------------------------
+# --- (q) no discoverable pid must be LOUD, and stay visible ------------------
 #
 # any_pid_alive treats "no recorded pids" as "liveness is not our signal", which silently
 # disables process-stop detection. That is reachable in normal use (a wrapper script, a
 # container, a host with neither /proc nor lsof), so arm must say so rather than let the
-# captain believe a finding kind is armed when it is not.
+# captain believe a finding kind is armed when it is not. A watchdog that quietly stops
+# watching is the exact failure /observe exists to prevent, so the warning is a banner and
+# NOT a one-off: arm's output scrolls away while the session lives on, so `status` carries
+# the degraded state for the session's whole life too.
 new_home nopids
 err=$(FM_HOME="$HOME_DIR" "$OBSERVE" arm idle --source "file:$LOG" 2>&1 >/dev/null)
 assert_contains "$err" "process stop cannot be detected" \
   "(q) arming a project with no live process must warn that a stop cannot be detected"
+assert_contains "$err" "PROCESS-STOP DETECTION IS DISABLED" \
+  "(q) the warning must state plainly that stop detection is disabled, not bury it in prose"
+assert_contains "$err" "--all" \
+  "(q) the warning must name --all as the remedy when the filter may have hidden the process"
 grep -qx 'pids=' "$HOME_DIR/state/observe-idle/session" \
   || fail "(q) the session must record that it found no pids"
-pass "arm: warns when no pid was found, rather than silently disabling stop detection"
+out=$(observe status idle)
+assert_contains "$out" "stop-detection=DISABLED" \
+  "(q) the degraded state must survive in status, not only in the transient arm output"
+pass "arm: a session with no pinned pid is loudly degraded, in arm AND in status"
+
+# --- (ss) --all: the escape hatch, and the SAME rule at arm and at poll -------
+#
+# Discovery is a filter, so it can hide a project that IS running - an entrypoint whose argv[0]
+# reads as a shell or an agent tool. `list --all` could always see past it; `arm` could not, so
+# such a project could only ever be armed with stop detection off, with no supported way to turn
+# it on. The rule --all selects is RECORDED in the session, because arm and the poll must answer
+# "is this project running" identically: a poll re-discovering under a stricter rule than arm
+# pinned with would find nothing and convict a live project of having stopped.
+if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
+  new_home allflag
+  ( cd "$HOME_DIR/projects/app" && exec -a treehouse sleep 30 ) &
+  FILTERED_PID=$!
+  sleep 0.3
+
+  observe arm app --source "file:$LOG" >/dev/null
+  grep -qx 'pids=' "$HOME_DIR/state/observe-app/session" \
+    || fail "(ss) without --all the filtered process must stay hidden - that is the case --all exists for"
+
+  observe arm app --all --source "file:$LOG" >/dev/null
+  grep -qx "pids=$FILTERED_PID" "$HOME_DIR/state/observe-app/session" \
+    || fail "(ss) --all must pin the pid the filter hid, got: $(grep '^pids=' "$HOME_DIR/state/observe-app/session")"
+  grep -qx 'all=1' "$HOME_DIR/state/observe-app/session" \
+    || fail "(ss) --all must be RECORDED, so the poll can re-discover under the same rule arm used"
+  out=$(observe status app)
+  assert_contains "$out" "stop-detection=on" "(ss) a session that pinned a pid must report stop detection as on"
+
+  # The threading proof. The recorded pid is replaced with a dead one while the filtered process
+  # is still very much alive - the shape a process-manager restart leaves behind. The poll must
+  # re-discover it with the filter OFF, adopt it, and stay silent.
+  sleep 0.1 &
+  DEAD=$!
+  wait "$DEAD" 2>/dev/null || true
+  sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+  out=$(check app)
+  [ -z "$out" ] || fail "(ss) a session armed with --all must re-discover with --all, but it woke: $out"
+  grep -qx "pids=$FILTERED_PID" "$HOME_DIR/state/observe-app/session" \
+    || fail "(ss) the poll must adopt the rediscovered pid under the session's own recorded rule"
+
+  # Negative control: the identical dead-pid state on a session armed WITHOUT --all really does
+  # convict, so the silence above is the recorded rule at work and not an artifact of this fixture.
+  observe arm app --source "file:$LOG" >/dev/null 2>&1
+  sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+  out=$(check app)
+  assert_contains "$out" "process stopped" \
+    "(ss) without the recorded --all rule the same live-but-filtered project reads as stopped"
+
+  kill "$FILTERED_PID" 2>/dev/null || true
+  wait "$FILTERED_PID" 2>/dev/null || true
+  pass "arm: --all pins a filtered process, and the poll re-discovers under that very same rule"
+else
+  pass "arm: --all threading skipped (no /proc and no lsof on this host)"
+fi
 
 # --- (r) an empty cmd: window must not wipe the cursor ------------------------
 #

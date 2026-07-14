@@ -38,6 +38,9 @@ Present the running ones to the captain as a numbered list, in outcome language 
 If exactly one project is running, select it automatically but still name it.
 If none is running, tell the captain that and stop; there is nothing to observe.
 
+Detection deliberately filters out commands that are never a running app - shells, editors, and firstmate's own tooling - so it can hide a project whose entrypoint happens to look like one.
+If the captain says a project is running and `list` disagrees, re-run with `--all` to see what the filter hid, and arm with `--all` if the process it shows is genuinely the project.
+
 ## 2. Learn what the project says it is allowed to do
 
 Do this **before** arming, and do not skip it.
@@ -55,7 +58,7 @@ With it you can catch a strategy opening a third position when the code declares
 Pick the log source from what the project actually exposes, then arm it:
 
 ```sh
-bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>] [--ignore <ere>] [--silence <secs>] [--cadence <secs>] [--max-lines <n>] [--from-start]
+bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>] [--ignore <ere>] [--silence <secs>] [--cadence <secs>] [--max-lines <n>] [--from-start] [--all]
 ```
 
 - `--source file:<path>` when the project writes a log file.
@@ -68,6 +71,11 @@ bin/fm-observe.sh arm <project> --source <spec> [--anomaly <ere>] [--event <ere>
 - `--cadence <secs>` how often the log is actually sampled while this session is armed (default 30s; the fleet default is 300s).
 - `--max-lines <n>` caps each section of a stashed finding payload (default 200), so an incident matching on nearly every line cannot blow up the very wake that matters most.
 - `--from-start` replays the log's existing content instead of starting at its current end; use it only when the history is the point.
+- `--all` pins the project's process without the command filter, for the case in step 1 where the filter hid it.
+
+If `arm` prints its **process-stop detection is disabled** banner, it pinned no process, so this session can never tell you the project died - it will simply go quiet, which is exactly what a healthy project looks like.
+Do not accept that silently: if the project really is running, re-arm with `--all`; if it is not, say so to the captain and do not leave a half-blind session armed.
+`status` keeps reporting `stop-detection=DISABLED` for as long as such a session lives, so check it rather than trusting that arming succeeded.
 
 Every pattern is an extended regular expression, and `arm` refuses one it cannot compile - including a combination of `--anomaly` and `--event` that is only invalid together, such as a stray trailing `|`, because the poll matches on the two combined.
 A refusal is not an obstacle to work around: an uncompilable pattern matches nothing, so the session would watch the project blind.
