@@ -35,7 +35,9 @@
 #   4. context digest - data/projects.md, data/secondmates.md, data/captain.md,
 #                       data/learnings.md: read-only, always safe, always runs.
 #   5. fleet digest   - data/backlog.md, every state/*.meta, a bounded
-#                       state/*.status tail, state/.afk, and a cheap
+#                       state/*.status tail, every observation session (armed
+#                       or released; an armed one is supervised work even with
+#                       an empty fleet), state/.afk, and a cheap
 #                       per-task endpoint-liveness read: read-only, always runs.
 #   6. closing reminder - prints the context-specific watcher next step; this
 #                       script points back to the emitted harness supervision

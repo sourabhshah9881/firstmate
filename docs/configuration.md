@@ -253,7 +253,8 @@ For direct client invocations, environment values override `.env`; bootstrap act
 
 The locked session-start bootstrap step turns the token into local generated state.
 It writes `state/x-watch.check.sh`, a check shim that runs `bin/fm-x-poll.sh`, and `config/x-mode.env`, which exports `FM_CHECK_INTERVAL=30` for watcher processes in that home.
-This section is the single owner of the X-mode cadence contract: an X instance polls every 30 seconds instead of the default 300, only an X instance speeds up because a non-X home has no `config/x-mode.env`, and the session-start supervision operating block includes the cadence instruction when that file exists.
+This section is the single owner of the X-mode cadence contract: an X instance polls every 30 seconds instead of the default 300, only an X instance speeds up from this knob because a non-X home has no `config/x-mode.env`, and the session-start supervision operating block includes the cadence instruction when that file exists.
+It is not the only cadence knob: an armed observation session speeds the sweep up through its own file ("Observation sessions" below), the watcher sweeps at the fastest cadence either knob asks for, and neither knob reads, writes, or removes the other's file.
 The active primary-harness supervision protocol owns how that sourced cadence reaches the watcher process.
 Because `bin/fm-watch.sh` reads `FM_CHECK_INTERVAL` only at process start, a cadence transition - opt-in while a watcher is already running, or opt-out - is applied by restarting the home-scoped watcher through the emitted harness protocol; bootstrap deliberately never restarts the watcher itself.
 While away mode is active the daemon owns the watcher and its default cadence applies; away-mode X cadence is a deferred follow-up.
@@ -315,6 +316,7 @@ These paths need `jq` to build the JSON payload, but they run before token and n
 `config/observe.env` (local, gitignored) is generated, not hand-written: the `/observe` skill's `bin/fm-observe.sh arm` records the armed session's `--cadence` (default 30 seconds) there, and `stop` - or the self-release that fires once the observed process is confirmed gone - removes it again.
 It is the same cadence-knob shape X mode uses for `config/x-mode.env`, but `bin/fm-watch.sh` re-reads it every cycle, so arming and releasing a session change the sweep cadence without a watcher restart.
 The watcher sweeps at the fastest cadence any knob asks for, and it never reads, writes, or removes X mode's file.
+That self-read is also why an armed session keeps its cadence while away mode is active: the watcher picks the file up itself, rather than depending on the primary harness protocol to source it into the watcher process the way X mode's knob does.
 A faster sweep is not a faster fleet: each check runs no more often than the `# fm-check-interval: <seconds>` minimum it declares, so an observation session speeds up only its own poll and leaves every merge poll on the base `FM_CHECK_INTERVAL` cadence.
 An armed session is supervised work even with an empty fleet - `fm_supervision_status` in `bin/fm-supervision-lib.sh` counts it - so the guards, the turn-end guard, and the session-start digest all require a live watcher for it.
 `bin/fm-watch.sh`'s header owns the check contract, and `bin/fm-observe.sh`'s header owns the session mechanics.
