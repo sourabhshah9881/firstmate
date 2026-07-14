@@ -97,6 +97,14 @@
 #                session gone before releasing it left one that was armed but permanently
 #                silent - the shim, the fleet's fast cadence and the guards' demand for a live
 #                watcher all outliving the project, with every later poll exiting on the marker
+#           (pp) a file: window past the byte cap is clipped on WHOLE LINES, as a cmd: window
+#                already was. Clipping on an arbitrary byte opened the window mid-line, and that
+#                fragment was triaged like a real line: it could match the anomaly pattern on a
+#                truncation artifact alone, and it entered the suppression ledger under a key no
+#                later full copy of the same line could ever match
+#           (qq) a shim whose session dir vanished out-of-band SELF-CLEANS. Exiting silently left
+#                the watcher calling a permanently dead check every sweep and the whole fleet on
+#                a fast cadence no `status` could name and no `stop` was ever run to reconcile
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -1311,3 +1319,62 @@ assert_present "$HOME_DIR/state/observe-app/released" "(oo) the release must be 
 [ "$(sup_status)" = "0 0 0" ] || fail "(oo) a dead project must not keep demanding a watcher, got '$(sup_status)'"
 assert_present "$HOME_DIR/state/observe-app/session" "(oo) the session record must still survive for a re-arm"
 pass "poll: a teardown interrupted part-way is finished by the next poll, never left armed and frozen"
+
+# --- (pp) a file: clip lands on a whole line ----------------------------------
+#
+# A backlog larger than the byte cap is clipped to its newest MAX_BYTES, and that clip lands on
+# an arbitrary BYTE, so the window it opened started MID-LINE. The fragment was then triaged like
+# a real line: it could match the anomaly pattern on nothing but a truncation artifact, hide an
+# anomaly whose head was cut off, and enter the suppression ledger under a key no later full copy
+# of that line could ever match. The cmd: path already clipped on whole lines; the file: path now
+# does too.
+new_home fileclip
+export FM_OBSERVE_MAX_BYTES=512
+pad() { printf '%s\n' "$(printf 'x%.0s' $(seq 1 "$(( ${1} - 1 ))"))"; }  # <n> -> a benign line of exactly n bytes
+
+# Laid out so the clip lands EXACTLY on the "ERROR-free" of a benign line: 5 head pads (815B),
+# then "checkpoint saved " (17B) puts the cut at that E, and 489B of trailing pads closes the
+# 512-byte window. Cut there, the fragment reads "ERROR-free and healthy" and matches ^ERROR -
+# a wake, with a truncation artifact as its only evidence. The whole line never matches.
+for _ in 1 2 3 4 5; do pad 163 >> "$LOG"; done
+printf 'checkpoint saved ERROR-free and healthy\n' >> "$LOG"
+for _ in 1 2 3; do pad 163 >> "$LOG"; done
+observe arm app --source "file:$LOG" --anomaly '^ERROR' --from-start >/dev/null
+
+out=$(check app)
+[ -z "$out" ] || fail "(pp) a mid-line fragment left by the byte clip must never be triaged as a line: got '$out'"
+# The fragment is dropped ONCE: the cursor still advances past the whole read, so the next poll
+# is silent rather than re-reading the same clipped backlog forever.
+out=$(check app)
+[ -z "$out" ] || fail "(pp) the consumed byte-clipped file: window must not re-wake: got '$out'"
+
+# Trimming the head cannot make the observer blind: a whole anomaly after the clip still surfaces.
+printf 'ERROR fresh boom\n' >> "$LOG"
+out=$(check app)
+assert_contains "$out" "1 anomalies" "(pp) a whole anomaly after the clip must still wake firstmate"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep 'ERROR fresh boom' "$HOME_DIR/$payload" "(pp) the whole anomaly line must reach the payload"
+unset FM_OBSERVE_MAX_BYTES
+pass "poll: a file: window past the byte cap is clipped on whole lines, never mid-line"
+
+# --- (qq) an orphaned shim self-cleans ----------------------------------------
+#
+# A session dir removed out-of-band left the shim behind: the poll exited silently on the missing
+# session file forever, so the watcher kept calling a permanently dead check every sweep while the
+# fleet stayed on this session's fast cadence - with nothing left for `status` to name, and stop
+# reconciling only if someone thought to run it. The poll is the one component guaranteed to
+# notice, so it gives back exactly what a release gives back: its shim, its stamp, its cadence.
+new_home orphan
+ORPHAN_ENV="$HOME_DIR/config/observe.env"
+observe arm app --source "file:$LOG" --cadence 30 >/dev/null
+assert_present "$HOME_DIR/state/observe-app.check.sh" "(qq) arm must write the shim"
+assert_present "$ORPHAN_ENV" "(qq) arm must take the fast cadence"
+
+rm -rf "$HOME_DIR/state/observe-app"
+out=$(check app)
+[ -z "$out" ] || fail "(qq) a poll whose session is gone must stay silent: got '$out'"
+assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+  "(qq) a poll whose session is gone must remove its own shim, not be swept by the watcher forever"
+assert_absent "$ORPHAN_ENV" \
+  "(qq) an orphaned session must not strand the whole fleet on its fast check cadence"
+pass "poll: a shim whose session vanished cleans itself up instead of polling silently forever"

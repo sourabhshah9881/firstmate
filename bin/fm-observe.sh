@@ -43,7 +43,9 @@
 # would block by design.
 #
 # SOURCES:
-#   file:<path>   tail a log file by byte offset; survives truncation and rotation
+#   file:<path>   tail a log file by byte offset; survives truncation and rotation, and a
+#                 backlog past the byte cap is clipped to its newest WHOLE lines, so a
+#                 mid-line fragment is never triaged as a line (read_file_source)
 #   cmd:<shell>   stdout of a bounded shell command is the recent log window; the cursor
 #                 is the whole PREVIOUS window, and the new lines are whatever follows the
 #                 two windows' overlap, so an overlapping window re-emits nothing whatever
@@ -742,6 +744,14 @@ run_source_cmd() {  # <shell command> -> stdout
 # rotated, so the cursor resets to 0 rather than reading garbage. A huge backlog is
 # clipped to the last MAX_BYTES so one burst cannot blow up the payload.
 #
+# That clip lands on an arbitrary BYTE, so the window it opens starts mid-line. The clip is
+# therefore on whole lines, exactly as a cmd: window is (see clip_window): the leading
+# fragment is dropped rather than triaged, because a fragment is indistinguishable from a
+# real line downstream - it can match the anomaly pattern on a truncation artifact, hide an
+# anomaly whose head was cut off, and enter the suppression ledger under a key no later full
+# copy of that line can ever match. The cursor still advances past the whole read, so the
+# fragment is dropped once, not re-read forever.
+#
 # The new offset is staged in cursor.next, never written straight to cursor: reading a line
 # must not CONSUME it, because the poll can still die before the wake that carries it is out
 # (see WAKE DURABILITY in the header). commit_cursor promotes it once the wake is delivered.
@@ -758,7 +768,11 @@ read_file_source() {  # <path> <session-dir>
     start=$((size - MAX_BYTES))
   fi
   if [ "$size" -gt "$start" ]; then
-    tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES"
+    if [ "$start" -ne "$offset" ]; then
+      tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES" | tail -n +2
+    else
+      tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES"
+    fi
   fi
   printf '%s\n' "$size" > "$sdir/cursor.next"
   return 0
@@ -1032,7 +1046,17 @@ cmd_poll() {
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
-  [ -f "$sfile" ] || exit 0  # not armed: silence, so a stale shim is harmless
+  # Not armed: the session dir was removed out-of-band, so this shim can never report
+  # anything again. Silence alone would leave the watcher calling a permanently dead check
+  # every sweep, and would strand the fleet on this session's fast cadence with nothing left
+  # for `status` to name or `stop` to reconcile. The poll is the one component guaranteed to
+  # notice, so it gives back exactly what release_session gives back - the shim, its cadence
+  # stamp, and this session's share of the knob - and goes quiet. Every step is idempotent.
+  if [ ! -f "$sfile" ]; then
+    rm -f "$(shim_file "$proj")" "$(shim_stamp_file "$proj")"
+    write_cadence_knob
+    exit 0
+  fi
 
   source=$(session_get "$sfile" source)
   anomaly=$(session_get "$sfile" anomaly)
