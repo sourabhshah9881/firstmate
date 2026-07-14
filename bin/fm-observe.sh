@@ -59,16 +59,29 @@
 #   - the log source went unreachable, or the app stopped (see STOP DETECTION below)
 #   - silence past --silence seconds, when output was expected
 #
-# STOP DETECTION: a dead recorded pid is a suspicion, never the verdict. A project restarted
-# by its own process manager - pm2, systemd, a supervisor, a full-restart reloader - comes
-# back under NEW pids, so every pid recorded at arm time is dead while the project is very
-# much alive. Reporting that as a stop would end observation (the session releases itself)
-# on a project that is still running. So once every recorded pid is dead, the poll re-runs
-# the SAME generic discovery `list` uses (running_processes: a live process whose cwd is
-# under projects/<name>), and adopts whatever it finds into the session record instead of
-# declaring a stop. Only when discovery genuinely finds nothing is the project stopped: one
-# wake carrying the last readable log window, then the session releases itself. The rescan
-# runs only on the rare all-pids-dead path, so the steady-state poll pays nothing for it.
+# STOP DETECTION: a dead recorded pid is a suspicion, never the verdict, and one poll is
+# never enough to convict. A project restarted by its own process manager - pm2, systemd, a
+# supervisor, a full-restart reloader - comes back under NEW pids, so every pid recorded at
+# arm time is dead while the project is very much alive. Reporting that as a stop would end
+# observation (the session releases itself, irreversibly) on a project that is still running.
+# So once every recorded pid is dead, the poll re-runs the SAME generic discovery `list` uses
+# (running_processes: a live process whose cwd is under projects/<name>), and adopts whatever
+# it finds into the session record instead of declaring a stop.
+#
+# Discovery finding nothing is still not a verdict, because a restart has a GAP - systemd's
+# RestartSec, a pm2 backoff, a reloader that tears down before it rebuilds - in which the old
+# process is gone and the new one does not exist yet. A poll landing in that gap sees exactly
+# what a real death looks like. So the project must be MISSING CONTINUOUSLY for
+# FM_OBSERVE_MISSING_GRACE seconds (default 120, which comfortably covers an ordinary
+# process-manager restart) before the stop is declared: the first missing poll only stamps
+# state/observe-<project>/missing-since, and any later poll that re-discovers a live process
+# adopts it, clears the stamp, and carries on silently - a restart never costs a false stop
+# wake and never releases the session. While the stop is unconfirmed the poll also holds the
+# log cursor where it is, so the final window is still unread when the grace elapses and the
+# stop wake carries it as evidence rather than a poll during the gap having consumed it.
+# Only once the grace has elapsed is the project stopped: one wake carrying the last readable
+# log window, then the session releases itself. The rescan runs only on the rare
+# all-pids-dead path, so the steady-state poll pays nothing for it.
 # Everything else is absorbed silently, as is a repeat of a finding already reported (see
 # the suppression ledger below). Matching is case-insensitive ERE.
 #
@@ -86,6 +99,15 @@
 # matched lines vary from sweep to sweep - or shrink back to an already-reported subset - is
 # still absorbed, which a hash of the whole matched set could not do. That is what makes the
 # skill's "dispatch once, then absorb the repeats until it lands" mechanical rather than a hope.
+#
+# WAKE DURABILITY: a poll may be killed at any moment - the watcher caps every check at
+# FM_CHECK_TIMEOUT, and a watcher restart takes its check child with it. So nothing that
+# CONSUMES a finding happens before the wake that carries it is actually out: the log cursor
+# is committed (commit_cursor) and the suppression ledger is stamped (record_reported_lines)
+# only AFTER the payload is written and the wake line is printed. A poll killed before that
+# re-reads the same window on the next poll and reports it again. The failure mode is one
+# duplicate wake, which the ledger makes cheap, never a finding consumed by a poll that died
+# before anyone was woken - which no later poll could recover, because the lines are gone.
 #
 # LINE IDENTITY (normalize_key owns it, and it is ONE rule for every matched line): a line is
 # the same finding as another when they differ only in VOLATILE NOISE. Volatile noise is a
@@ -124,6 +146,12 @@ PENDING_KEEP=${FM_OBSERVE_PENDING_KEEP:-20}
 REPEAT_COOLDOWN=${FM_OBSERVE_REPEAT_COOLDOWN:-900}
 # Normalized matched lines kept in the suppression ledger; the newest survive.
 LEDGER_KEEP=${FM_OBSERVE_LEDGER_LINES:-1000}
+# Seconds a project must be CONTINUOUSLY missing - every recorded pid dead AND discovery
+# finding nothing - before its stop is declared. It covers the gap a process manager leaves
+# between the old process exiting and the new one appearing, so a restart is never mistaken
+# for a death and the session is never released out from under a live project.
+MISSING_GRACE=${FM_OBSERVE_MISSING_GRACE:-120}
+case "$MISSING_GRACE" in ''|*[!0-9]*) MISSING_GRACE=120 ;; esac
 # Seconds between watcher check sweeps while a session is armed. The watcher's own poll
 # cycle (FM_POLL, default 15s) is the real floor on responsiveness, so a cadence below it
 # buys nothing.
@@ -170,8 +198,12 @@ Usage:
       (FM_OBSERVE_REPEAT_COOLDOWN, default 900s) elapses. A project whose recorded
       pids are all dead is re-discovered before anything is reported, so a restart
       under a process manager is adopted rather than mistaken for a stop. Only once
-      discovery finds nothing is the stop reported, once, and the session releases
-      itself: the shim and the fast watcher cadence go back, and its record remains.
+      discovery has found nothing for FM_OBSERVE_MISSING_GRACE seconds (default 120,
+      which covers the gap a process manager leaves mid-restart) is the stop reported,
+      once, and the session releases itself: the shim and the fast watcher cadence go
+      back, and its record remains. The log cursor and the suppression ledger are both
+      committed only after that wake is printed, so a poll killed mid-flight re-reports
+      its finding rather than swallowing it.
 
   fm-observe.sh status [<project>]
       Show sessions, their state (armed, or released after the project stopped),
@@ -527,7 +559,8 @@ cmd_arm() {
   # the same reason: a re-arm is a NEW session, so a previous session's death or its
   # already-reported findings must never silence this one.
   rm -f "$sdir/reported-gone" "$sdir/reported-silence" "$sdir/reported-unreachable" \
-    "$sdir/needs-prime" "$sdir/released" "$sdir/reported-lines" "$sdir/reported-lines.next"
+    "$sdir/needs-prime" "$sdir/released" "$sdir/reported-lines" "$sdir/reported-lines.next" \
+    "$sdir/missing-since"
   rm -f "$(shim_stamp_file "$proj")"
 
   # Start at the current end of the log unless asked to replay: arming must not
@@ -654,8 +687,13 @@ run_source_cmd() {  # <shell command> -> stdout
 # New lines from a file source, by byte offset. A file that shrank was truncated or
 # rotated, so the cursor resets to 0 rather than reading garbage. A huge backlog is
 # clipped to the last MAX_BYTES so one burst cannot blow up the payload.
+#
+# The new offset is staged in cursor.next, never written straight to cursor: reading a line
+# must not CONSUME it, because the poll can still die before the wake that carries it is out
+# (see WAKE DURABILITY in the header). commit_cursor promotes it once the wake is delivered.
 read_file_source() {  # <path> <session-dir>
   local path=$1 sdir=$2 offset size start
+  rm -f "$sdir/cursor.next"
   [ -f "$path" ] || return 1
   offset=$(cat "$sdir/cursor" 2>/dev/null || printf '0')
   case "$offset" in ''|*[!0-9]*) offset=0 ;; esac
@@ -668,8 +706,18 @@ read_file_source() {  # <path> <session-dir>
   if [ "$size" -gt "$start" ]; then
     tail -c "+$((start + 1))" "$path" | head -c "$MAX_BYTES"
   fi
-  printf '%s\n' "$size" > "$sdir/cursor"
+  printf '%s\n' "$size" > "$sdir/cursor.next"
   return 0
+}
+
+# Consume the window this poll read, and ONLY once its wake is out: every exit that has
+# finished with the window calls this, and a poll killed before its wake reaches firstmate
+# never does - so the next poll re-reads the same lines instead of losing them. Both source
+# kinds stage their next cursor the same way, so one promotion serves both.
+commit_cursor() {  # <session-dir>
+  local sdir=$1
+  [ -f "$sdir/cursor.next" ] || return 0
+  mv "$sdir/cursor.next" "$sdir/cursor"
 }
 
 # A cmd: window is bounded only by whatever the command chooses to return, so it is clipped
@@ -920,6 +968,7 @@ cmd_poll() {
   local sdir sfile source anomaly event ignore silence maxlines pids
   local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
   local payload rel ts parts summary quiet_for n_matched keyed shown_keys live gone=0 unreachable=0
+  local missing_since missing_for=0
 
   sdir=$(session_dir "$proj")
   sfile=$(session_file "$proj")
@@ -950,18 +999,45 @@ cmd_poll() {
   # suspicion is confirmed with the same generic discovery `list` uses, and live pids are
   # adopted into the session record instead. Discovery walks the process table, so it runs
   # ONLY here, on the rare all-recorded-pids-dead path - never on a healthy poll.
+  #
+  # Discovery coming up empty is still not the verdict, because a restart has a GAP - the old
+  # process is already gone and the new one does not exist yet - that is indistinguishable
+  # from a death in a single poll. So the project must stay missing for MISSING_GRACE seconds
+  # before the stop is declared, and any poll that re-discovers it in the meantime clears the
+  # suspicion. release_session is irreversible, so the grace window is what makes it safe.
   if ! any_pid_alive "$pids"; then
     live=$(discover_project_pids "$proj")
     if [ -n "$live" ]; then
       session_set "$sfile" pids "$live"
       pids=$live
+      rm -f "$sdir/missing-since"
     else
-      gone=1
+      missing_since=$(cat "$sdir/missing-since" 2>/dev/null || printf '')
+      case "$missing_since" in
+        ''|*[!0-9]*)
+          missing_since=$(now_epoch)
+          printf '%s\n' "$missing_since" > "$sdir/missing-since"
+          ;;
+      esac
+      missing_for=$(( $(now_epoch) - missing_since ))
+      [ "$missing_for" -ge 0 ] || missing_for=0
+      [ "$missing_for" -ge "$MISSING_GRACE" ] && gone=1
     fi
+  else
+    rm -f "$sdir/missing-since"
   fi
   # Already reported: the log is frozen, and only a re-arm after a restart makes this
   # session meaningful again. Stay quiet rather than re-reading a dead project's log.
   if [ "$gone" -eq 1 ] && [ -e "$sdir/reported-gone" ]; then
+    exit 0
+  fi
+  # Missing, but not yet for long enough to convict: the project is probably mid-restart. Say
+  # nothing, and deliberately read nothing - leaving the cursor where it is keeps what may be
+  # the project's FINAL window unconsumed, so the stop wake still carries the traceback that
+  # explains the death instead of a poll during the restart gap having eaten it. A source that
+  # is unreachable because the process is down is explained by that, so it is not a finding of
+  # its own either. If the project comes back, the held window is read and triaged then.
+  if [ "$gone" -eq 0 ] && [ -e "$sdir/missing-since" ]; then
     exit 0
   fi
 
@@ -983,7 +1059,6 @@ cmd_poll() {
     fi
   else
     rm -f "$sdir/reported-unreachable"
-    [ -f "$sdir/cursor.next" ] && mv "$sdir/cursor.next" "$sdir/cursor"
   fi
 
   # Any output at all proves the project is alive, so liveness is refreshed from the RAW
@@ -1057,6 +1132,9 @@ cmd_poll() {
           "observe $proj: no log output for ${quiet_for}s (expected activity within ${silence}s)"
       fi
     fi
+    # Nothing in this window is a finding, so consuming it loses nothing: commit and move on.
+    # Not committing here would re-read the same benign window forever and never advance.
+    commit_cursor "$sdir"
     exit 0
   fi
 
@@ -1069,7 +1147,11 @@ cmd_poll() {
   # A stop is never suppressed: it is reported exactly once by its own marker, and it carries
   # the final window.
   if [ "$gone" -eq 0 ] && [ -n "$matched" ]; then
-    finding_has_unreported_line "$sdir" "$shown_keys" || exit 0
+    if ! finding_has_unreported_line "$sdir" "$shown_keys"; then
+      # Deliberately absorbed, so this window has been dealt with and may be consumed.
+      commit_cursor "$sdir"
+      exit 0
+    fi
   fi
 
   payload=''
@@ -1088,7 +1170,7 @@ cmd_poll() {
     {
       printf '# observe %s - %s\n' "$proj" "$ts"
       printf '# source: %s\n' "$source"
-      [ "$gone" -eq 1 ] && printf '# process: stopped (pid %s no longer running, and no live process was found under projects/%s); this is its FINAL log window\n' "${pids// /,}" "$proj"
+      [ "$gone" -eq 1 ] && printf '# process: stopped (pid %s no longer running, and no live process has been found under projects/%s for %ss); this is its FINAL log window\n' "${pids// /,}" "$proj" "$missing_for"
       printf '# new lines: %s (anomalies %s, events %s)\n' "$n_new" "$n_anom" "$n_event"
       if [ "$n_matched" -gt "$maxlines" ]; then
         printf '\n## matched (%s of %s; truncated, not-yet-reported lines kept first)\n' "$maxlines" "$n_matched"
@@ -1123,7 +1205,7 @@ cmd_poll() {
   # forever, unless firstmate remembered to run stop by hand. The session record and the
   # findings journal survive, so a re-arm after a restart is one command.
   if [ "$gone" -eq 1 ]; then
-    summary="observe $proj: process stopped (pid ${pids// /,} no longer running, and no live process was found under projects/$proj); log is frozen, re-arm after a restart"
+    summary="observe $proj: process stopped (pid ${pids// /,} no longer running, and no live process has been found under projects/$proj for ${missing_for}s); log is frozen, re-arm after a restart"
     if [ -n "$payload" ]; then
       summary="$summary; final log window (${n_win} lines"
       [ -n "$parts" ] && summary="$summary, $parts"
@@ -1132,6 +1214,7 @@ cmd_poll() {
       summary="$summary; no final log output was readable"
     fi
     report_once "$sdir/reported-gone" "$summary"
+    commit_cursor "$sdir"
     release_session "$proj" "$sdir"
     exit 0
   fi
@@ -1143,15 +1226,18 @@ cmd_poll() {
   fi
   printf '%s\n' "$summary"
 
-  # Stamped only now, AFTER the wake line firstmate is woken by has actually been printed.
-  # Stamping before it claimed firstmate had been woken with these lines while the poll could
-  # still die first - the watcher's FM_CHECK_TIMEOUT kill, or a payload that could not be
-  # written - and the finding then stayed absorbed for the whole cooldown with no wake ever
-  # having happened. Stamping last fails the other way: at worst one duplicate wake, never a
-  # silently swallowed finding.
+  # Both of the things that CONSUME this finding happen only now, AFTER the wake line firstmate
+  # is woken by has actually been printed. Stamping the ledger first claimed firstmate had been
+  # woken with these lines while the poll could still die before printing - the watcher's
+  # FM_CHECK_TIMEOUT kill, or a payload that could not be written - and the finding then stayed
+  # absorbed for the whole cooldown with no wake ever having happened. Committing the cursor
+  # first was worse: the lines were consumed from the log window, so no later poll could
+  # recover them at all, and a one-shot finding was lost outright. Doing both last fails the
+  # other way: at worst one duplicate wake, never a silently swallowed finding.
   if [ -n "$shown_keys" ]; then
     record_reported_lines "$sdir" "$shown_keys"
   fi
+  commit_cursor "$sdir"
 }
 
 # Keep the pending dir bounded; firstmate deletes what it has read, and a forgotten

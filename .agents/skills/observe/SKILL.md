@@ -134,6 +134,7 @@ The poll enforces that rather than trusting you to remember it: an unchanged rec
 A new or changed finding always wakes you, so the suppression can never hide a second, different problem behind the first.
 Two lines are the same finding only when they differ in volatile noise alone - a timestamp, a uuid, a hex blob, or a long id-like number - so a crash recurring with a new timestamp and a new order id is absorbed after its first wake.
 A small counter is never noise, because a declared constraint is stated in one: `opened position 3 of 2 max` still wakes you after a benign `opened position 1 of 2 max`, whether or not that line also reads as an error.
+The suppression is deliberately biased toward waking you twice rather than losing a finding: a poll that is killed before its wake reaches you re-reports the same lines on the next one, so treat a finding you have already dispatched or journaled as an absorb (case (c)) rather than dispatching it twice.
 
 The crewmate does every write, in its own worktree, gated by no-mistakes.
 Firstmate's hands stay off the project.
@@ -166,7 +167,9 @@ Tell the captain observation has ended.
 The findings journal under `data/observe-<project>/` survives; the runtime session state does not, and the faster watcher cadence is released back to the fleet default.
 
 If the project stops on its own, you get one `process stopped` wake and then silence - the log is frozen, so re-arm after it restarts rather than waiting for wakes that can never come.
-A `process stopped` wake means the project is genuinely gone, not merely running under different pids: a project its own process manager restarted is re-discovered and adopted, and observation simply continues without a wake.
+A `process stopped` wake means the project is genuinely gone, not merely running under different pids and not merely mid-restart.
+A project its own process manager restarted is re-discovered and adopted, and observation simply continues without a wake - and because a restart leaves a gap in which nothing is running at all, the stop is declared only after the project has been missing continuously for the confirmation window (`FM_OBSERVE_MISSING_GRACE`, default 120s), never on the strength of one poll.
+So a `process stopped` wake can lag the death by up to that window, which is the price of never ending observation on a project that was about to come back.
 That one wake carries the project's **final log window** in its payload, which is usually the traceback or fatal error that explains the death; read it before you conclude anything about why the project stopped.
 That same wake releases the session: the poll shim, the faster watcher cadence, and the supervision claim are all given back automatically, because a frozen log can never fire again.
 Its record survives (`status` shows it as `released`), so re-arming after the captain restarts the project is one `arm` command - and you do not need `stop` for a project that has already died.

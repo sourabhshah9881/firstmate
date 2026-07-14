@@ -82,6 +82,12 @@
 #                only that line was absorbed and firstmate never saw it at all
 #           (ii) --max-lines 0 is refused: it would write a payload with no evidence in it and
 #                record an empty key, so every sweep would wake firstmate with nothing to read
+#           (ll) nothing CONSUMES a finding before its wake is out: a poll killed at the wake
+#                re-reads and re-reports the same one-shot line. Committing the cursor at read
+#                time destroyed it outright, and no ledger could bring back lines that are gone
+#           (mm) a stop is confirmed over a grace window, never on one poll. A process manager's
+#                restart gap looks exactly like a death, and convicting on it released the
+#                session - shim, cadence and supervision claim, irreversibly - on a live project
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -107,6 +113,12 @@ new_home() {  # <name> -> a fresh firstmate home with two project clones
 }
 
 nlines() { printf '%s' "$1" | grep -c '' || true; }
+
+# A stop is only declared after the project has been missing for FM_OBSERVE_MISSING_GRACE
+# seconds, so a process manager's restart gap is never mistaken for a death. The cases below
+# are about what a CONFIRMED stop does, so they confirm on the first missing poll; (mm) owns
+# the grace window itself and sets its own value.
+export FM_OBSERVE_MISSING_GRACE=0
 
 # --- (a)(b) discovery -------------------------------------------------------
 
@@ -1067,13 +1079,16 @@ out=$(check app)
 [ "$(nlines "$out")" = "1" ] || fail "(kk) the armed patterns must actually triage: got '$out'"
 pass "arm: an uncompilable or newline-carrying pattern is refused, instead of arming a permanently blind session"
 
-# --- (ll) the ledger is stamped only after the wake is delivered ----------------
+# --- (ll) nothing consumes a finding before its wake is delivered ---------------
 #
-# record_reported_lines used to stamp the suppression ledger BEFORE the payload was written and
-# the wake line printed. A poll killed in that window - the watcher's FM_CHECK_TIMEOUT, a failed
-# payload write - marked the finding as already reported while firstmate was never woken, so it
-# stayed absorbed for the whole cooldown: the finding was swallowed silently. Stamping last fails
-# the other way, toward one duplicate wake.
+# A poll can die at any moment: the watcher caps every check at FM_CHECK_TIMEOUT, and a watcher
+# restart takes its check child with it. Both of the things that CONSUME a finding used to happen
+# before the wake was out. The ledger was stamped first, so a killed poll marked the finding as
+# already reported while firstmate was never woken and it stayed absorbed for the whole cooldown.
+# Worse, the cursor was committed at READ time, so the lines were consumed from the log window
+# outright: no later poll could recover them, and a ONE-SHOT finding - a single traceback that
+# never recurs - was lost for good. Both now happen only after the wake line is printed, so a
+# killed poll costs at most a duplicate wake.
 new_home ledger-order
 observe arm app --source "file:$LOG" >/dev/null
 printf 'ERROR Traceback: division by zero\n' >> "$LOG"
@@ -1085,14 +1100,91 @@ if [ -s "$HOME_DIR/state/observe-app/reported-lines" ]; then
   fail "(ll) a poll that died before delivering its wake must not record the finding as reported"
 fi
 
-# The cursor advanced past the line, so only the ledger can bring this finding back - which is
-# the whole point: an undelivered finding must still reach firstmate.
-printf 'ERROR Traceback: division by zero\n' >> "$LOG"
+# Nothing more is written to the log: the ONE-SHOT traceback must come back purely because the
+# killed poll never consumed it, which is the property a stamped ledger alone cannot give.
 out=$(check app)
-[ "$(nlines "$out")" = "1" ] || fail "(ll) an undelivered finding must wake on the next poll, not be absorbed: got '$out'"
-assert_contains "$out" "anomalies" "(ll) the recovered wake must still name the finding"
+[ "$(nlines "$out")" = "1" ] || fail "(ll) an undelivered finding must be re-read and wake on the next poll: got '$out'"
+assert_contains "$out" "1 anomalies" "(ll) the recovered wake must still name the finding"
+payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+assert_grep "division by zero" "$HOME_DIR/$payload" \
+  "(ll) the recovered wake must carry the very line the killed poll failed to deliver"
 assert_present "$HOME_DIR/state/observe-app/reported-lines" \
   "(ll) a delivered wake must record its lines, so the repeat is absorbed"
+
 out=$(check app)
-[ -z "$out" ] || fail "(ll) once delivered, the repeat must be absorbed as before: got '$out'"
-pass "poll: a finding is recorded as reported only after its wake is actually delivered"
+[ -z "$out" ] || fail "(ll) once delivered, the finding must be consumed and not re-wake: got '$out'"
+pass "poll: a finding is consumed - cursor and ledger - only after its wake is actually delivered"
+
+# --- (mm) a stop is confirmed over time, never on a single poll -----------------
+#
+# A process manager's restart has a GAP: systemd's RestartSec, a pm2 backoff, a reloader that
+# tears down before it rebuilds. In that gap every recorded pid is dead AND discovery finds
+# nothing, which is exactly what a real death looks like. Convicting on one poll therefore
+# reported a stop and called release_session - which gives back the shim, the fast cadence and
+# the supervision claim IRREVERSIBLY - on a project that was seconds from being back. So the
+# project must stay missing for the whole grace window, and a poll that re-discovers it clears
+# the suspicion silently.
+new_home gonegrace
+if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
+  export FM_OBSERVE_MISSING_GRACE=3
+  observe arm app --source "file:$LOG" >/dev/null
+
+  sleep 0.1 &
+  DEAD=$!
+  wait "$DEAD" 2>/dev/null || true
+  printf 'ERROR Traceback: the death\n' >> "$LOG"
+  sed -i.bak "s/^pids=.*/pids=$DEAD/" "$HOME_DIR/state/observe-app/session"
+
+  out=$(check app)
+  [ -z "$out" ] || fail "(mm) a project missing for less than the grace window must say nothing: got '$out'"
+  assert_present "$HOME_DIR/state/observe-app.check.sh" \
+    "(mm) an unconfirmed stop must never release the poll shim"
+  assert_absent "$HOME_DIR/state/observe-app/released" \
+    "(mm) an unconfirmed stop must never release the session"
+  assert_present "$HOME_DIR/state/observe-app/missing-since" \
+    "(mm) the first missing poll must record when the project went missing, not convict on it"
+
+  # The project comes back under a new pid, as a process manager restarts it. The suspicion is
+  # dropped silently, the new pid is adopted, and observation simply carries on.
+  ( cd "$HOME_DIR/projects/app" && exec sleep 30 ) &
+  NEW_PID=$!
+  sleep 0.3
+  out=$(check app)
+  kill "$NEW_PID" 2>/dev/null || true
+
+  assert_not_contains "$out" "process stopped" \
+    "(mm) a project that came back inside the grace window must never be reported as stopped"
+  assert_absent "$HOME_DIR/state/observe-app/missing-since" \
+    "(mm) re-discovering the project must clear the missing marker"
+  assert_present "$HOME_DIR/state/observe-app.check.sh" \
+    "(mm) a restarted project must keep its poll shim: observation continues"
+  # The window held back during the gap was not consumed by it, so it is triaged now.
+  assert_contains "$out" "1 anomalies" \
+    "(mm) the window held while the project was missing must be triaged once it is back, not eaten"
+
+  # Now the project really is gone. It stays missing past the grace window, and only THEN is the
+  # stop declared: once, with the final log window, and the session releases itself.
+  wait "$NEW_PID" 2>/dev/null || true
+  printf 'ERROR Traceback: fatal shutdown\n' >> "$LOG"
+  out=$(check app)
+  [ -z "$out" ] || fail "(mm) the first poll of a real death must still wait out the grace window: got '$out'"
+  sleep 4
+  out=$(check app)
+  [ "$(nlines "$out")" = "1" ] || fail "(mm) a project missing past the grace window must wake exactly once: got '$out'"
+  assert_contains "$out" "process stopped" "(mm) a confirmed stop must be reported"
+  assert_contains "$out" "final log window" "(mm) the confirmed stop must carry the final log window"
+  payload=$(printf '%s\n' "$out" | sed 's/.*-> //')
+  assert_grep "fatal shutdown" "$HOME_DIR/$payload" \
+    "(mm) holding the cursor while the stop is unconfirmed must keep the FINAL window for its wake"
+  assert_present "$HOME_DIR/state/observe-app/released" \
+    "(mm) a confirmed stop must release the session"
+  assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+    "(mm) a confirmed stop must give the poll shim back"
+  out=$(observe poll app)
+  [ -z "$out" ] || fail "(mm) a confirmed stop must be reported once, never every cycle: got '$out'"
+
+  export FM_OBSERVE_MISSING_GRACE=0
+  pass "poll: a stop is only declared after the project has been missing for the whole grace window"
+else
+  pass "poll: stop-confirmation grace skipped (no /proc and no lsof on this host)"
+fi

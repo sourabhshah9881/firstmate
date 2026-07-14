@@ -358,6 +358,7 @@ FM_OBSERVE_MAX_BYTES=262144     # newest bytes of a sampled log window kept, so 
 FM_OBSERVE_PENDING_KEEP=20      # per-session finding payloads kept under state/observe-<project>/pending/; the oldest are pruned
 FM_OBSERVE_REPEAT_COOLDOWN=900  # seconds an already-reported observation finding stays absorbed before it may wake firstmate again
 FM_OBSERVE_LEDGER_LINES=1000    # normalized matched lines kept in a session's repeat-suppression ledger; the newest survive
+FM_OBSERVE_MISSING_GRACE=120    # seconds an observed project must be continuously missing - every recorded pid dead and discovery finding nothing - before its stop is declared, so a process manager's restart gap is never mistaken for a death
 FM_CODEX_WATCH_CHECKPOINT=180   # seconds per foreground watcher checkpoint in Codex primary supervision
 FM_CREW_STATE_NM_TIMEOUT=10   # seconds allowed per no-mistakes query inside fm-crew-state.sh
 FM_CREW_STATE_RUNS_LIMIT=200  # recent no-mistakes runs rows scanned when cross-branch attribution falls back from axi status
