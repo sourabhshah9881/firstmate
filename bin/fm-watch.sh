@@ -682,7 +682,8 @@ while :; do
   fi
 
   # Liveness beacon for fm-guard.sh: a fresh mtime here means a watcher is
-  # alive. Supervision scripts warn when this goes stale with tasks in flight.
+  # alive. Supervision scripts warn when this goes stale while work needs
+  # supervision - a task in flight, or an armed observation session.
   touch "$STATE/.last-watcher-beat"
 
   # Slow per-task checks (firstmate writes these, e.g. a merged-PR poll).
