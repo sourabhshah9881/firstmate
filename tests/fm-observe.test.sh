@@ -1188,6 +1188,59 @@ else
   pass "poll: restart adoption skipped (no /proc and no lsof on this host)"
 fi
 
+# --- (jjs) --all re-discovery is pinned to the command subject arm recorded -----
+#
+# --all turns off the shell/editor/agent filter, so a bare shell cwd-ed into the clone is
+# discoverable under it. Without a second constraint, re-discovery would adopt that shell as the
+# project the moment the real app died, and mask the death forever. Re-discovery is therefore
+# pinned to the command subjects arm recorded: a respawned app (same command, new pid) is
+# re-adopted, but an unrelated shell in the same cwd is never mistaken for the project.
+new_home allsubject
+if [ -d /proc ] || command -v lsof >/dev/null 2>&1; then
+  # The real app runs under a command the filter would hide ("treehouse"), so it is pinned with
+  # --all - exactly the case where the subject pin, not the ignore filter, is the only guard.
+  ( cd "$HOME_DIR/projects/app" && exec -a treehouse sleep 30 ) &
+  APP_PID=$!
+  sleep 0.3
+  observe arm app --all --source "file:$LOG" >/dev/null
+  grep -qx "pids=$APP_PID" "$HOME_DIR/state/observe-app/session" \
+    || fail "(jjs) --all must pin the live app, got: $(grep '^pids=' "$HOME_DIR/state/observe-app/session")"
+  grep -qx 'subjects=treehouse' "$HOME_DIR/state/observe-app/session" \
+    || fail "(jjs) arm must record the pinned command subject, got: $(grep '^subjects=' "$HOME_DIR/state/observe-app/session")"
+
+  # Positive: the app is restarted under the SAME command with a NEW pid. It must be re-adopted
+  # and stay silent, exactly as a process-manager restart should be.
+  kill "$APP_PID" 2>/dev/null || true
+  wait "$APP_PID" 2>/dev/null || true
+  ( cd "$HOME_DIR/projects/app" && exec -a treehouse sleep 30 ) &
+  RESPAWN_PID=$!
+  sleep 0.3
+  out=$(check app)
+  [ -z "$out" ] || fail "(jjs) a respawned app with the same command subject must be re-adopted silently, but it woke: $out"
+  grep -qx "pids=$RESPAWN_PID" "$HOME_DIR/state/observe-app/session" \
+    || fail "(jjs) the respawned app must be adopted under its new pid, got: $(grep '^pids=' "$HOME_DIR/state/observe-app/session")"
+
+  # Negative: the app dies and only an UNRELATED shell remains cwd-ed in the clone. Under --all
+  # the ignore filter is off, so without the subject pin this shell would be adopted and hide the
+  # death. It must NOT be adopted, and the stop must be reported once the grace window elapses.
+  kill "$RESPAWN_PID" 2>/dev/null || true
+  wait "$RESPAWN_PID" 2>/dev/null || true
+  ( cd "$HOME_DIR/projects/app" && exec -a bash sleep 30 ) &
+  SHELL_PID=$!
+  sleep 0.3
+  printf 'ERROR fatal: shutting down\n' >> "$LOG"
+  out=$(check app)
+  kill "$SHELL_PID" 2>/dev/null || true
+  wait "$SHELL_PID" 2>/dev/null || true
+  assert_contains "$out" "process stopped" \
+    "(jjs) a bare shell in the clone must NOT be adopted under --all, so the death is still reported"
+  assert_absent "$HOME_DIR/state/observe-app.check.sh" \
+    "(jjs) the unmasked stop must still release the poll shim"
+  pass "poll: --all re-discovery re-adopts only the pinned command subject, never a bare shell in the clone"
+else
+  pass "poll: --all subject-pinned re-discovery skipped (no /proc and no lsof on this host)"
+fi
+
 # --- (kk) an unusable pattern is refused at arm --------------------------------
 #
 # An invalid ERE makes `grep -E` exit 2 having printed nothing, and the poll wraps every grep

@@ -411,10 +411,11 @@ port_table() {
 # Everything awk needs is handed over through the ENVIRONMENT, never `-v`: -v processes backslash
 # escapes, and IGNORE_COMMS contains `\.`, so -v would quietly hand awk a different regex than the
 # one written above.
-running_processes() {  # [--all]
-  local all=${1:-}
+running_processes() {  # [--all] [<subjects>]
+  local all=${1:-} subjects=${2:-}
   proc_table | FM_OBS_PROJECTS="$PROJECTS" FM_OBS_IGNORE="$IGNORE_COMMS" \
     FM_OBS_INTERP="$INTERPRETER_COMMS" FM_OBS_ALL="$all" FM_OBS_SELF="$$" \
+    FM_OBS_SUBJECTS="$subjects" \
     FM_OBS_ANCESTRY="$(self_ancestry)" FM_OBS_PORTS="$(port_table)" \
     awk -F'\t' '
     function base(s) {
@@ -486,6 +487,13 @@ running_processes() {  # [--all]
         seenport[key] = 1
         ports[p[1]] = (p[1] in ports) ? ports[p[1]] "," p[2] : p[2]
       }
+      # The set of command subjects arm pinned. When present, re-discovery keeps only a
+      # candidate whose subject matches one of them, so a bare shell cwd-ed into the clone
+      # is never adopted as the project - even under --all, where the ignore filter is off.
+      # Absent (an older shim, or arm-time discovery that pins nothing yet) means no
+      # constraint, so behaviour is unchanged.
+      nsub = split(ENVIRON["FM_OBS_SUBJECTS"], sv, /[ \t]+/)
+      for (i = 1; i <= nsub; i++) if (sv[i] != "") { wanted[sv[i]] = 1; havewanted = 1 }
     }
     # Two passes, because a candidates parent can appear anywhere in the table - after it, or
     # among the rows that carry no cwd at all. The whole parent map must therefore be built
@@ -506,10 +514,12 @@ running_processes() {  # [--all]
         pid = c_pid[i]
         if (pid in anc) continue
         if (is_self(pid)) continue
-        if (all != "--all" && tolower(subject(c_cmd[i])) ~ ignore_re) continue
+        subj = subject(c_cmd[i])
+        if (all != "--all" && tolower(subj) ~ ignore_re) continue
+        if (havewanted && !(subj in wanted)) continue
         out = (pid in ports) ? join_ports(ports[pid]) : "-"
         if (out == "") out = "-"
-        printf "%s\t%s\t%s\t%s\n", c_proj[i], pid, out, c_cmd[i]
+        printf "%s\t%s\t%s\t%s\t%s\n", c_proj[i], pid, out, c_cmd[i], subj
       }
     }'
 }
@@ -522,9 +532,22 @@ running_processes() {  # [--all]
 # convenience: a session armed with the ignore filter off must be POLLED with it off too, or the
 # poll would answer the question differently than arm did - it would re-discover nothing, stamp
 # the project missing, and declare a stop on a project arm could plainly see.
-discover_project_pids() {  # <project> [--all] -> space-separated pids, empty when nothing is running
+#
+# The optional subjects argument is the poll's other half of the same discipline: arm records the
+# command subjects it pinned, and re-discovery passes them here so only a process whose subject
+# matches one of those is re-adopted. Empty means no constraint (arm-time discovery, or an older
+# session record with no subjects field).
+discover_project_pids() {  # <project> [--all] [<subjects>] -> space-separated pids, empty when nothing is running
+  local proj=$1 all=${2:-} subjects=${3:-}
+  running_processes "$all" "$subjects" | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -
+}
+
+# The distinct command subjects of a project's live processes, space-separated. Subjects are
+# single whitespace-free tokens (argv0 basename, or the script name behind an interpreter), so
+# they round-trip through the space-separated session field exactly.
+discover_project_subjects() {  # <project> [--all] -> space-separated distinct subjects
   local proj=$1 all=${2:-}
-  running_processes "$all" | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -
+  running_processes "$all" | awk -F'\t' -v p="$proj" '$1 == p { print $5 }' | sort -u | paste -sd' ' -
 }
 
 # The discovery rule this session was armed under, as the flag running_processes takes.
@@ -696,7 +719,7 @@ assert_valid_ere() {  # <flag> <ere>
 cmd_arm() {
   local proj='' source='' anomaly=$DEFAULT_ANOMALY event='' ignore='' silence=0 maxlines=200 from_start=''
   local cadence=$DEFAULT_CADENCE all=''
-  local sdir sfile shim pids
+  local sdir sfile shim pids subjects
 
   proj=${1:-}
   [ -n "$proj" ] || die "arm needs a project name (see --help)"
@@ -763,7 +786,10 @@ cmd_arm() {
   mkdir -p "$sdir/pending" "$DATA/observe-$proj" || die "cannot create session state under $sdir"
 
   pids=$(discover_project_pids "$proj" "$all")
+  subjects=$(discover_project_subjects "$proj" "$all")
 
+  # Staged and moved into place so a concurrent watcher poll on a re-arm (the previous session's
+  # shim still exists) can never read a half-written record - the same discipline session_set uses.
   {
     printf 'project=%s\n' "$proj"
     printf 'projectdir=%s\n' "$PROJECTS/$proj"
@@ -778,8 +804,12 @@ cmd_arm() {
     # pinned these pids with (see discover_project_pids).
     [ "$all" = "--all" ] && printf 'all=1\n'
     printf 'pids=%s\n' "$pids"
+    # The command subjects arm pinned, so re-discovery re-adopts only a process whose command
+    # matches - never a bare shell or editor that happens to share the clone's cwd.
+    printf 'subjects=%s\n' "$subjects"
     printf 'armed=%s\n' "$(now_epoch)"
-  } > "$sfile"
+  } > "$sfile.next"
+  mv "$sfile.next" "$sfile"
 
   now_epoch > "$sdir/last-activity"
   # Every per-session marker is cleared here, needs-prime included: it is the only
@@ -1270,7 +1300,7 @@ cmd_poll() {
   local proj=${1:-}
   [ -n "$proj" ] || die "poll needs a project name"
   proj=$(require_project_name "$proj") || exit 1
-  local sdir sfile source anomaly event ignore silence maxlines pids match_re
+  local sdir sfile source anomaly event ignore silence maxlines pids subjects match_re
   local new window filtered anom_lines event_lines matched matched_shown n_new n_win n_anom n_event
   local payload rel ts parts summary quiet_for n_matched keyed shown_keys live gone=0 unreachable=0
   local missing_since missing_for=0 final_read=''
@@ -1296,6 +1326,7 @@ cmd_poll() {
   silence=$(session_get "$sfile" silence)
   maxlines=$(session_get "$sfile" maxlines)
   pids=$(session_get "$sfile" pids)
+  subjects=$(session_get "$sfile" subjects)
   case "$silence" in ''|*[!0-9]*) silence=0 ;; esac
   case "$maxlines" in ''|*[!0-9]*) maxlines=200 ;; esac
   # A session file written before the arm-time floor existed could still carry 0, and a payload
@@ -1337,8 +1368,10 @@ cmd_poll() {
   if ! any_pid_alive "$pids"; then
     # Under the SAME discovery rule arm pinned these pids with, never a fresh default: a session
     # armed with --all that re-discovered with the ignore filter back on would find nothing, and
-    # would convict a project it can plainly see of having stopped.
-    live=$(discover_project_pids "$proj" "$(session_all_flag "$sfile")")
+    # would convict a project it can plainly see of having stopped. Constrained to the command
+    # subjects arm pinned, so a respawned app (same command, new pid) is re-adopted while a bare
+    # shell sitting in the clone is not - the gap --all would otherwise leave open.
+    live=$(discover_project_pids "$proj" "$(session_all_flag "$sfile")" "$subjects")
     if [ -n "$live" ]; then
       session_set "$sfile" pids "$live"
       pids=$live
