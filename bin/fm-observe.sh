@@ -542,14 +542,6 @@ discover_project_pids() {  # <project> [--all] [<subjects>] -> space-separated p
   running_processes "$all" "$subjects" | awk -F'\t' -v p="$proj" '$1 == p { print $2 }' | paste -sd' ' -
 }
 
-# The distinct command subjects of a project's live processes, space-separated. Subjects are
-# single whitespace-free tokens (argv0 basename, or the script name behind an interpreter), so
-# they round-trip through the space-separated session field exactly.
-discover_project_subjects() {  # <project> [--all] -> space-separated distinct subjects
-  local proj=$1 all=${2:-}
-  running_processes "$all" | awk -F'\t' -v p="$proj" '$1 == p { print $5 }' | sort -u | paste -sd' ' -
-}
-
 # The discovery rule this session was armed under, as the flag running_processes takes.
 session_all_flag() {  # <session-file>
   [ "$(session_get "$1" all)" = "1" ] && printf -- '--all\n'
@@ -719,7 +711,7 @@ assert_valid_ere() {  # <flag> <ere>
 cmd_arm() {
   local proj='' source='' anomaly=$DEFAULT_ANOMALY event='' ignore='' silence=0 maxlines=200 from_start=''
   local cadence=$DEFAULT_CADENCE all=''
-  local sdir sfile shim pids subjects
+  local sdir sfile shim pids subjects armrows
 
   proj=${1:-}
   [ -n "$proj" ] || die "arm needs a project name (see --help)"
@@ -785,8 +777,13 @@ cmd_arm() {
   shim=$(shim_file "$proj")
   mkdir -p "$sdir/pending" "$DATA/observe-$proj" || die "cannot create session state under $sdir"
 
-  pids=$(discover_project_pids "$proj" "$all")
-  subjects=$(discover_project_subjects "$proj" "$all")
+  # One process-table snapshot feeds both pids and subjects: two separate scans could pin a
+  # pid whose subject never lands in subjects= (the process exits between scans), which would
+  # later make the poll's subject filter reject that app's legitimate respawn and report a
+  # false stop. running_processes emits pid (field 2) and subject (field 5) per row.
+  armrows=$(running_processes "$all" | awk -F'\t' -v p="$proj" '$1 == p')
+  pids=$(printf '%s\n' "$armrows" | awk -F'\t' 'NF { print $2 }' | paste -sd' ' -)
+  subjects=$(printf '%s\n' "$armrows" | awk -F'\t' 'NF { print $5 }' | sort -u | paste -sd' ' -)
 
   # Staged and moved into place so a concurrent watcher poll on a re-arm (the previous session's
   # shim still exists) can never read a half-written record - the same discipline session_set uses.
