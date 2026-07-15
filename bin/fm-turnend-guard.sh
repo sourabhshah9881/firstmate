@@ -112,21 +112,33 @@ fi
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 
+# Supervised work is in-flight tasks PLUS armed observation sessions: an observed
+# project's log sample runs only from the watcher's check sweep, so a turn that
+# ends with no watcher ends blind for it exactly as it does for a crewmate.
 fm_supervision_status "$STATE" "$GRACE"
-[ "$FM_SUP_IN_FLIGHT" -gt 0 ] || exit 0
+[ "$FM_SUP_SUPERVISED" -gt 0 ] || exit 0
 fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" && exit 0
 
 afk=0
 [ -e "$STATE/.afk" ] && afk=1
 x_mode=0
 [ -f "$CONFIG/x-mode.env" ] && x_mode=1
-REASON=$("$SCRIPT_DIR/fm-supervision-instructions.sh" --afk "$afk" --x-mode "$x_mode" --repair-line 2>/dev/null \
-  || printf '%s\n' 'tasks in flight, no live watcher - resume supervision according to the session-start operating block before ending the turn')
+REASON=$("$SCRIPT_DIR/fm-supervision-instructions.sh" --afk "$afk" --x-mode "$x_mode" --observe "$FM_SUP_OBSERVING" --repair-line 2>/dev/null \
+  || printf '%s\n' 'work in flight, no live watcher - resume supervision according to the session-start operating block before ending the turn')
 rule='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
 {
   printf '●%s\n' "$rule"
   printf '●  TURN WOULD END BLIND - SUPERVISION IS OFF\n'
-  printf '●  %s task(s) in flight, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_IN_FLIGHT" "$FM_SUP_BEACON_DESC"
+  # With only an observation session armed, FM_SUP_IN_FLIGHT is 0, and leading with
+  # "0 task(s) in flight" contradicts the alarm it is opening.
+  if [ "$FM_SUP_IN_FLIGHT" -gt 0 ]; then
+    printf '●  %s task(s) in flight, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_IN_FLIGHT" "$FM_SUP_BEACON_DESC"
+  else
+    printf '●  %s piece(s) of supervised work, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_SUPERVISED" "$FM_SUP_BEACON_DESC"
+  fi
+  if [ "$FM_SUP_OBSERVING" -gt 0 ]; then
+    printf '●  %s observed project(s) armed: their log sample only runs from the watcher, so observation is dead until it is back.\n' "$FM_SUP_OBSERVING"
+  fi
   printf '●  %s\n' "$REASON"
   printf '●%s\n' "$rule"
 } >&2

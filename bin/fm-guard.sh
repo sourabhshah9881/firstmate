@@ -5,7 +5,10 @@
 # First, always warn if the firstmate primary checkout (FM_ROOT) is on a named
 # non-default branch, because that means firstmate-on-itself work landed in the
 # primary instead of an isolated worktree.
-# Then, if any task is in flight (a state/<id>.meta exists) and the watcher's
+# Then, if this home has work needing supervision - a task in flight (a
+# state/<id>.meta exists) or an armed observation session (a state/observe-*/
+# session without a `released` marker, whose log sample only ever runs from the
+# watcher's check sweep) - and the watcher's
 # liveness beacon (state/.last-watcher-beat, touched every poll cycle) is
 # missing or older than FM_GUARD_GRACE seconds, prints a loud, clearly delimited
 # banner so the agent cannot skim past it in the tool output of whatever it was
@@ -60,19 +63,22 @@ if [ -n "$tangle_branch" ]; then
   } >&2
 fi
 
-# Compute in-flight count and watcher-beacon freshness via the shared
-# grace-based predicate (bin/fm-supervision-lib.sh). Only act with tasks in
-# flight; count them so the banner can say how much is riding on an absent
-# watcher.
+# Compute supervised-work count and watcher-beacon freshness via the shared
+# grace-based predicate (bin/fm-supervision-lib.sh). Only act when there is work
+# a watcher must cover - an in-flight task OR an armed observation session, whose
+# poll shim runs only from the watcher's check sweep - and count both so the
+# banner can say how much is riding on an absent watcher.
 fm_supervision_status "$STATE" "$GRACE"
 in_flight=$FM_SUP_IN_FLIGHT
+observing=$FM_SUP_OBSERVING
+supervised=$FM_SUP_SUPERVISED
 watcher_fresh=$FM_SUP_WATCHER_FRESH
 beacon_desc=$FM_SUP_BEACON_DESC
-[ "$in_flight" -eq 0 ] && exit 0
+[ "$supervised" -eq 0 ] && exit 0
 
 [ -s "$FM_WAKE_QUEUE" ] && queue_pending=true
 
-# No fresh watcher with tasks in flight is the dangerous state: emit a prominent,
+# No fresh watcher with supervised work is the dangerous state: emit a prominent,
 # bordered banner FIRST so it reads as an alarm, not a buried stderr line.
 if [ "$watcher_fresh" = false ]; then
   afk=0
@@ -85,13 +91,24 @@ if [ "$watcher_fresh" = false ]; then
     --read-only "$READ_ONLY" \
     --afk "$afk" \
     --x-mode "$x_mode" \
+    --observe "$observing" \
     --queue-pending "$queue_arg" \
     --repair-line 2>/dev/null || printf '%s\n' 'Resume supervision according to the session-start operating block.')
   rule='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
   {
     printf '●%s\n' "$rule"
     printf '●  WATCHER DOWN - SUPERVISION IS OFF\n'
-    printf '●  %s task(s) in flight, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$in_flight" "$beacon_desc" "$GRACE"
+    # Lead with what is actually riding on the absent watcher. With only an observation
+    # session armed, in_flight is 0, and "0 task(s) in flight" read as a self-contradicting
+    # alarm.
+    if [ "$in_flight" -gt 0 ]; then
+      printf '●  %s task(s) in flight, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$in_flight" "$beacon_desc" "$GRACE"
+    else
+      printf '●  %s piece(s) of supervised work, but no watcher has a fresh beacon (last beat: %s, grace %ss).\n' "$supervised" "$beacon_desc" "$GRACE"
+    fi
+    if [ "$observing" -gt 0 ]; then
+      printf '●  %s observed project(s) armed: their log sample only runs from the watcher, so observation is dead until it is back.\n' "$observing"
+    fi
     if [ "$READ_ONLY" -eq 1 ]; then
       printf '●  This read-only session should report the lapse, not repair it.\n'
     else

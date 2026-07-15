@@ -47,6 +47,9 @@ mkdir -p "$STATE"
 
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# The check contract's per-check stamp naming, shared with the scripts that WRITE checks.
+# shellcheck source=bin/fm-check-lib.sh
+. "$SCRIPT_DIR/fm-check-lib.sh"
 # Shared wake classifier (captain-relevant verbs + signal/stale/heartbeat
 # predicates), the SAME library the away-mode daemon uses, so the triage policy
 # has one definition.
@@ -97,8 +100,64 @@ fi
 POLL=${FM_POLL:-15}                   # seconds between cycles
 HEARTBEAT=${FM_HEARTBEAT:-600}        # base seconds between heartbeat scans
 HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}  # heartbeat backoff cap
-CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # seconds between *.check.sh sweeps
+CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # base seconds between *.check.sh sweeps
 CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
+#
+# THE CHECK CONTRACT (owned here; AGENTS.md sections 7 and 8 and the writers of check
+# shims - bin/fm-pr-check.sh, bin/fm-bootstrap.sh's X shim, bin/fm-observe.sh - point at
+# this block rather than restating it):
+#
+#   1. A state/*.check.sh prints ONE line iff firstmate should wake, and NOTHING
+#      otherwise. Silence is what makes a check cost zero tokens.
+#   2. It must finish within FM_CHECK_TIMEOUT seconds; run_check kills it otherwise.
+#   3. It MAY declare its own minimum interval with a comment line
+#         # fm-check-interval: <seconds>
+#      and is then run no more often than that, whatever the sweep cadence is. A check
+#      with NO declaration runs at the base FM_CHECK_INTERVAL cadence, which is exactly
+#      the behavior every check had before declarations existed.
+#
+# Rule 3 is what keeps a fast cadence SCOPED to the thing that asked for it. Observing a
+# live project needs a sweep far faster than the fleet default, and a check can never run
+# more often than this watcher SWEEPS - so the sweep cadence is the observation cadence,
+# and bin/fm-observe.sh records an armed session's cadence in config/observe.env (the same
+# knob shape X mode uses for config/x-mode.env) and removes it on stop. Speeding the SWEEP
+# up used to speed up every OTHER check with it: a 30s observation session made each task's
+# merge poll shell out to gh ten times as often for the life of the session. Now the sweep
+# runs fast while each check is gated on its own declared (or base) interval, so the
+# observation shim polls at 30s and the merge poll stays at its 300s. Per-check last-run
+# state lives in state/.last-check-<name>, so the cadence survives a watcher restart.
+OBSERVE_CADENCE="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/observe.env"
+check_interval() {  # how often the SWEEP itself runs: the fastest cadence any knob asks for
+  local secs
+  secs=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*FM_CHECK_INTERVAL=\([0-9][0-9]*\)[[:space:]]*$/\1/p' \
+    "$OBSERVE_CADENCE" 2>/dev/null | tail -n 1)
+  if [ -n "$secs" ] && [ "$secs" -gt 0 ] && [ "$secs" -lt "$CHECK_INTERVAL" ]; then
+    printf '%s\n' "$secs"
+    return 0
+  fi
+  printf '%s\n' "$CHECK_INTERVAL"
+}
+
+# The minimum interval ONE check asks for (rule 3 above), else the base cadence - never
+# the sweep's accelerated cadence, which is what made a fast session amplify every check.
+check_declared_interval() {  # <check-script>
+  local secs
+  secs=$(sed -n 's/^[[:space:]]*#[[:space:]]*fm-check-interval:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' \
+    "$1" 2>/dev/null | head -n 1)
+  if [ -n "$secs" ] && [ "$secs" -gt 0 ]; then
+    printf '%s\n' "$secs"
+    return 0
+  fi
+  printf '%s\n' "$CHECK_INTERVAL"
+}
+
+# Per-check last-run stamp. Keyed by file name so it survives a watcher restart, exactly
+# like the global .last-check marker it refines. The naming rule lives in fm-check-lib.sh
+# because a check's WRITER must remove the stamp with the check (bin/fm-observe.sh's stop
+# and self-release), and two hand-built spellings of it drift.
+check_stamp() {  # <check-script>
+  fm_check_stamp "$STATE" "$1"
+}
 SIGNAL_GRACE=${FM_SIGNAL_GRACE:-30}   # seconds to linger after a signal so trailing
                                       # signals (a status write, then the same turn's
                                       # turn-end hook) coalesce into one wake
@@ -623,7 +682,8 @@ while :; do
   fi
 
   # Liveness beacon for fm-guard.sh: a fresh mtime here means a watcher is
-  # alive. Supervision scripts warn when this goes stale with tasks in flight.
+  # alive. Supervision scripts warn when this goes stale while work needs
+  # supervision - a task in flight, or an armed observation session.
   touch "$STATE/.last-watcher-beat"
 
   # Slow per-task checks (firstmate writes these, e.g. a merged-PR poll).
@@ -633,18 +693,60 @@ while :; do
   # keeps producing signals - the slow poll (e.g. merge detection) would then
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
-  if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
+  #
+  # The sweep runs EVERY due check and enqueues EVERY one that fired, then wakes
+  # once at the end; it must never exit at the first check that prints. Exiting
+  # there starves every check sorting behind a check that fires on every cycle -
+  # harmless while all checks were rare-firing (a merge poll prints once, on merge),
+  # but an observed project in a live incident (state/observe-<project>.check.sh)
+  # prints every sweep and sorts ahead of x-watch.check.sh and of most task ids, so
+  # it would starve the merge poll of the very PR dispatched to fix that incident.
+  # A silent check already costs a full sweep, so fairness here is free: it needs no
+  # rotation cursor and cannot be lost across a watcher restart. Enqueue still
+  # precedes both the .last-check advance and the wake, so a watcher killed mid-sweep
+  # loses no fired check.
+  #
+  # Fairness and per-check intervals BOTH hold: the sweep considers every check every
+  # time, and each check runs only once its own interval (check_declared_interval, the
+  # check contract's rule 3) has elapsed. Its stamp is advanced only AFTER any wake it
+  # produced is enqueued, so the enqueue-before-suppress ordering covers the per-check
+  # cadence marker too.
+  if [ "$(age_of "$STATE/.last-check")" -ge "$(check_interval)" ]; then
+    check_reason=""
+    check_fired=0
+    check_stamps=""
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
+      stamp=$(check_stamp "$c")
+      check_stamps="$check_stamps $(basename "$stamp")"
+      [ "$(age_of "$stamp")" -ge "$(check_declared_interval "$c")" ] || continue
       out=$(run_check "$c")
       if [ -n "$out" ]; then
         reason="check: $c: $out"
         fm_wake_append check "$c" "$reason" || exit 1
-        touch "$STATE/.last-check"
-        wake "$reason"
+        check_fired=$((check_fired + 1))
+        [ -n "$check_reason" ] || check_reason=$reason
       fi
+      touch "$stamp"
+    done
+    # The stamp is watcher-internal, so the watcher retires it: whoever removes a check
+    # (fm-teardown.sh, an X-mode opt-out, fm-observe.sh's stop or self-release) never has
+    # to know this convention exists, and a stamp can never outlive its check and delay a
+    # later check that happens to reuse the name.
+    for stamp in "$STATE"/.last-check-*; do
+      [ -e "$stamp" ] || continue
+      case " $check_stamps " in
+        *" $(basename "$stamp") "*) ;;
+        *) rm -f "$stamp" ;;
+      esac
     done
     touch "$STATE/.last-check"
+    if [ "$check_fired" -gt 0 ]; then
+      # The queue is the lossless record of all of them (drain it first, as ever);
+      # the printed reason stays one wake, naming the rest by count.
+      [ "$check_fired" -gt 1 ] && check_reason="$check_reason (+$((check_fired - 1)) more check(s) queued)"
+      wake "$check_reason"
+    fi
   fi
 
   # On the first changed signal, linger one grace period and re-scan before

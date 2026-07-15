@@ -2,7 +2,12 @@
 # Record a PR-ready task: appends pr=<url> and GitHub's pr_head=<sha> to
 # state/<id>.meta when available, then arms the watcher's merge poll by writing
 # state/<id>.check.sh, which prints one line iff the PR is merged (the watcher's
-# check contract: output = wake firstmate, silence = keep sleeping).
+# check contract: output = wake firstmate, silence = keep sleeping;
+# bin/fm-watch.sh's header owns it in full). The shim deliberately declares no
+# "# fm-check-interval:" minimum of its own, so the merge poll runs at the base
+# FM_CHECK_INTERVAL cadence even while an armed observation session is sweeping
+# the watcher faster - a fast session must never make this poll hit gh ten times
+# as often.
 # Usage: fm-pr-check.sh <task-id> <pr-url>
 set -eu
 

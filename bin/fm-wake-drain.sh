@@ -16,7 +16,8 @@ DRAIN_LOCK_HELD=false
 # Reuse fm-guard.sh's existing graced, beacon-based banner (FM_GUARD_GRACE) - do
 # not duplicate the beacon math. Because the watcher touches its beacon every
 # poll cycle, a normal fire leaves a recent beacon well inside grace and stays
-# silent; only a genuine stale-beyond-grace lapse with work in flight warns. Call
+# silent; only a genuine stale-beyond-grace lapse with work needing supervision -
+# an in-flight task or an armed observation session - warns. Call
 # after the queue is emptied so guard never re-prints its own queued-wakes notice
 # for the records this run just drained, and never let a guard hiccup change the
 # drain's exit status.

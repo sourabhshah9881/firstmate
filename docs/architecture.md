@@ -44,28 +44,34 @@ A bounded direct-report terminal tail can help diagnose a mismatch by showing th
 The snapshot strips control sequences, retains only capture metadata and literal event-corroboration flags, and never lets terminal evidence override a valid structured classification.
 The default path remains local-only; live GitHub enrichment exists only behind the bearings `--include-prs` opt-in.
 Optional X mode rides the same check path: the locked session-start bootstrap step drops a local `state/x-watch.check.sh` shim only after the user opts in with `FMX_PAIRING_TOKEN`, and non-X homes keep the default watcher behavior.
+An armed observation session (`bin/fm-observe.sh`) rides that check path too, and speeds the sweep up fleet-wide through `config/observe.env` for as long as it is armed.
+The check sweep therefore runs every due check and enqueues every one that fired before waking once, rather than exiting at the first check that prints: a check that fires on every sweep, which an observed project in a live incident does, would otherwise starve every check sorting after it, including the merge poll of the PR dispatched to fix that incident.
+A faster sweep is not a faster fleet: each check declares its own minimum interval with a `# fm-check-interval: <seconds>` line and runs no more often than that, and a check that declares nothing keeps the base `FM_CHECK_INTERVAL` cadence, so an observation session speeds up only its own poll rather than making every merge poll shell out to `gh` ten times as often.
+`bin/fm-watch.sh`'s header owns that check contract; per-check last-run state lives in `state/.last-check-<name>`, so the cadence survives a watcher restart exactly as the sweep marker does.
 
 At session start, `bin/fm-session-start.sh` emits exactly one primary-harness supervision block rendered by `bin/fm-supervision-instructions.sh` from `docs/supervision-protocols/`.
 That block owns the live wait shape for the running primary harness: Claude and Grok use background-notify cycles, Codex uses bounded foreground checkpoints, Pi uses its two tracked primary extensions, and OpenCode uses its TUI plugin.
 `bin/fm-watch-arm.sh` remains the verified arm wrapper for protocols that call it; it forks the watcher as a tracked child, verifies it is genuinely alive with a fresh liveness beacon, and prints exactly one honest status line (`started` / `attached` / restart-only `healthy` / `FAILED`, the last exiting non-zero).
 On `attached` it stays live until that existing cycle ends so background-notify harnesses do not get an empty false wake from a healthy no-op exit.
 Its `--restart` mode signals only the watcher recorded in the current home's `state/.watch.lock`, so restarting one home cannot kill sibling secondmate watchers.
-A pull-based guard (`bin/fm-guard.sh`) warns through supervision tool output if the primary checkout is tangled, or if tasks are in flight and that watcher stops running or queued wakes are waiting to be drained.
+A pull-based guard (`bin/fm-guard.sh`) warns through supervision tool output if the primary checkout is tangled, or if work needing supervision exists and that watcher stops running or queued wakes are waiting to be drained.
+Work needing supervision is in-flight tasks plus armed observation sessions: `fm_supervision_status` in `bin/fm-supervision-lib.sh` counts both, so an observed project with an empty fleet still requires a live watcher in the guards, the turn-end guard, and the session-start digest.
 The drain script calls that guard after emptying the queue, which avoids repeating the queued-wakes warning for records it just consumed while still warning on stale watcher liveness.
 It leads with prominent bordered banners for the tangle and no-watcher cases so they cannot be skimmed past.
-On every verified primary harness, tracked hook integration gives the primary session a push-based backstop: when work is in flight and no identity-matched watcher lock with a fresh beacon is live, direct Stop hooks block and passive turn-end hooks force one bounded follow-up.
+On every verified primary harness, tracked hook integration gives the primary session a push-based backstop: when supervised work exists and no identity-matched watcher lock with a fresh beacon is live, direct Stop hooks block and passive turn-end hooks force one bounded follow-up.
 The guard covers the main primary and genuinely marked secondmate homes, exempts child crewmate/scout worktrees, is loop-safe per harness, and is documented in [turnend-guard.md](turnend-guard.md).
 
 A presence-gated sub-supervisor (`bin/fm-supervise-daemon.sh`) extends this for walk-away supervision: the `/afk` skill starts it through the tracked foreground helper `bin/fm-afk-start.sh`, after which the watcher reverts to daemon-managed one-shot mode and the daemon self-handles routine wakes in bash.
 The watcher and daemon share `bin/fm-classify-lib.sh` for captain-relevant status verbs, declared-external-wait vocabulary, and status-scan primitives.
 The always-on watcher also uses that library's absorb classification on no-verb signals and first-sighting stale panes before status-log terminality is trusted, while the daemon maintains distinct wedge and declared-pause recheck cadences.
-The daemon escalates captain-relevant events, plus a bounded recheck for a declared pause that remains idle, as one batched, single-line digest prefixed with an in-band sentinel marker so firstmate can tell daemon injections apart from real messages.
+The daemon escalates captain-relevant events, plus a bounded recheck for a declared pause that remains idle, as one batched, single-line digest prefixed with a terminal-safe U+2063 sentinel marker so firstmate can tell daemon injections apart from real messages.
 Its supervisor injection path supports tmux and herdr panes, with `FM_SUPERVISOR_BACKEND` and `FM_SUPERVISOR_TARGET` resolved independently from the task-spawn backend.
 Pane existence, busy checks, composer checks, capture, and verified submit route through `bin/fm-backend.sh`: tmux keeps the same submit core used by the tmux send backend, while herdr uses native busy state, native agent-state submit confirmation on idle baselines, and its ANSI-aware structural composer classifier for pending-input guards and submit fallback.
 Composer-content classification has one shared owner, `bin/fm-composer-lib.sh`, used by tmux, herdr, Orca, and cmux after each adapter performs its own capture and composer-row recognition.
 The daemon injects only into an affirmatively `empty` composer, so both `pending` and `unknown` defer and a bare dead-shell prompt cannot receive an escalation; the complete policy is in [Composer-emptiness safety](herdr-backend.md#composer-emptiness-safety-2026-07-10-fleet-wide-across-all-four-backends).
 Unsupported supervisor backends refuse at daemon startup.
 Stalled escalation delivery writes `state/.subsuper-inject-wedged` and attempts a configured backend-independent active alert after `FM_MAX_DEFER_SECS` instead of silently deferring forever.
+On an unmarked return, `bin/fm-afk-return.sh` owns ordered shutdown, durable catch-up evidence, and the fail-closed gate that keeps ordinary work behind every live firstmate-actionable blocker.
 `fm-send.sh` selects a pre-Enter popup-settle for slash commands and for codex `$...` skill invocations using metadata-routed target `harness=` values, then adds its own `FM_SEND_SETTLE` pause after successful text sends so immediate peeks catch the receiving turn starting; the sub-supervisor uses only the shared submit core and does not pay that post-submit pause.
 
 ## Runtime session backends
@@ -116,6 +122,20 @@ The helper's header owns the exact signal detection, relocated-home limitation, 
 ## Two task shapes
 
 Ship tasks change projects and ship by project mode (`no-mistakes`, `direct-PR`, or `local-only`); scout tasks investigate, plan, reproduce bugs, or audit, then leave a report at `data/<id>/report.md` and never push.
+
+## Observing a running project
+
+The `/observe` skill watches a project that is running right now, and work can originate from what it sees.
+`bin/fm-observe.sh list` discovers running projects generically - a live process whose working directory is under `projects/<name>`, plus any port it listens on - and `arm` starts sampling a log source (a file, or the bounded stdout of a command such as an HTTP log endpoint).
+Before arming, firstmate reads the project's own code and records the constraints it declares about itself in `data/observe-<project>/constraints.md`, which is what makes this discrepancy detection rather than a log tail: a strategy opening a third position is a finding precisely because its own code declares a maximum of two.
+
+Observation cannot block supervision, so it never follows a log in the foreground.
+It rides the watcher's check contract instead: the generated `state/observe-<project>.check.sh` prints one line only when firstmate should wake, so a well-behaved project costs zero tokens, and an armed session is supervised work that keeps a live watcher required even with an empty fleet.
+A recurring finding wakes once and is then absorbed until it changes or its cooldown elapses, so a project stuck in an error loop cannot burn a firstmate turn every cadence period, while a genuinely different line always wakes.
+
+Findings resolve one of three ways, and the skill owns that rule: a clearly-wrong, bounded, legible problem auto-dispatches an ordinary ship crewmate (with the observed lines pasted into the brief and a regression test required); a product, strategy, destructive, or ambiguous call escalates to the captain; noise is absorbed and the session's patterns are tightened.
+Prime directive #1 holds throughout - firstmate never writes to the observed project and never starts, stops, or restarts its process; every write is a crewmate's, in its own worktree, behind the project's delivery mode.
+A session whose observed process dies reports one final log window and then releases itself, giving back its poll shim, its share of the watcher cadence, and its supervision claim, and keeping only the record the captain re-arms from.
 
 ## Dispatch profiles
 

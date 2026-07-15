@@ -253,7 +253,8 @@ For direct client invocations, environment values override `.env`; bootstrap act
 
 The locked session-start bootstrap step turns the token into local generated state.
 It writes `state/x-watch.check.sh`, a check shim that runs `bin/fm-x-poll.sh`, and `config/x-mode.env`, which exports `FM_CHECK_INTERVAL=30` for watcher processes in that home.
-This section is the single owner of the X-mode cadence contract: an X instance polls every 30 seconds instead of the default 300, only an X instance speeds up because a non-X home has no `config/x-mode.env`, and the session-start supervision operating block includes the cadence instruction when that file exists.
+This section is the single owner of the X-mode cadence contract: an X instance polls every 30 seconds instead of the default 300, only an X instance speeds up from this knob because a non-X home has no `config/x-mode.env`, and the session-start supervision operating block includes the cadence instruction when that file exists.
+It is not the only cadence knob: an armed observation session speeds the sweep up through its own file ("Observation sessions" below), the watcher sweeps at the fastest cadence either knob asks for, and neither knob reads, writes, or removes the other's file.
 The active primary-harness supervision protocol owns how that sourced cadence reaches the watcher process.
 Because `bin/fm-watch.sh` reads `FM_CHECK_INTERVAL` only at process start, a cadence transition - opt-in while a watcher is already running, or opt-out - is applied by restarting the home-scoped watcher through the emitted harness protocol; bootstrap deliberately never restarts the watcher itself.
 While away mode is active the daemon owns the watcher and its default cadence applies; away-mode X cadence is a deferred follow-up.
@@ -310,6 +311,16 @@ In dry-run, `fm-x-dismiss.sh` records `{request_id, endpoint:"dismiss"}` to the 
 The live answer and follow-up bodies intentionally stay the same shape, including optional `image`; the relay distinguishes them by endpoint, and dismiss stays `{request_id}`.
 These paths need `jq` to build the JSON payload, but they run before token and network checks, so they need neither `FMX_PAIRING_TOKEN` nor `curl`.
 
+## Observation sessions (config/observe.env)
+
+`config/observe.env` (local, gitignored) is generated, not hand-written: the `/observe` skill's `bin/fm-observe.sh arm` records the armed session's `--cadence` (default 30 seconds) there, and `stop` - or the self-release that fires once the observed process is confirmed gone - removes it again.
+It is the same cadence-knob shape X mode uses for `config/x-mode.env`, but `bin/fm-watch.sh` re-reads it every cycle, so arming and releasing a session change the sweep cadence without a watcher restart.
+The watcher sweeps at the fastest cadence any knob asks for, and it never reads, writes, or removes X mode's file.
+That self-read is also why an armed session keeps its cadence while away mode is active: the watcher picks the file up itself, rather than depending on the primary harness protocol to source it into the watcher process the way X mode's knob does.
+A faster sweep is not a faster fleet: each check runs no more often than the `# fm-check-interval: <seconds>` minimum it declares, so an observation session speeds up only its own poll and leaves every merge poll on the base `FM_CHECK_INTERVAL` cadence.
+An armed session is supervised work even with an empty fleet - `fm_supervision_status` in `bin/fm-supervision-lib.sh` counts it - so the guards, the turn-end guard, and the session-start digest all require a live watcher for it.
+`bin/fm-watch.sh`'s header owns the check contract, and `bin/fm-observe.sh`'s header owns the session mechanics.
+
 ## Environment variables
 
 Runtime tuning via environment variables (defaults shown):
@@ -326,6 +337,7 @@ HERDR_SESSION=default  # herdr-only: named session for normal backend ops; not e
 FM_BACKEND_HERDR_COMPOSER_LINES=20  # herdr-only: tail lines scanned by composer-state guard/fallback paths; idle-baseline submit confirmation uses agent-state
 FM_BACKEND_HERDR_IDLE_RE='^Type a message\.\.\.$'  # herdr-only: empty-composer placeholder regex after shared ghost extraction plus border and prompt stripping
 FM_BACKEND_HERDR_BARE_PROMPT_RE='^[❯›]'  # herdr-only: verified agent glyphs recognized as an UNBORDERED (bare) composer row, e.g. claude's ❯ or codex's ›; shell glyphs remain unknown rather than empty, and de-emphasised ghost/placeholder text (dim or dark-truecolor) after an agent prompt reads empty via the shared fm_composer_strip_ghost (docs/herdr-backend.md "Incident (2026-07-08)", "Incident (2026-07-10)")
+FM_BACKEND_HERDR_PI_COMPOSER_MAX_LINES=8  # herdr-only: maximum rows admitted between Pi's native-identity-corroborated separator pair; taller or ambiguous candidates stay unknown (docs/herdr-backend.md "Incident (2026-07-14)")
 FM_BACKEND_HERDR_SUBMIT_POLLS=6  # herdr-only: agent-state samples spread across each Enter attempt's budget when confirming a submit (docs/herdr-backend.md "Native agent-state submit confirmation")
 FM_BACKEND_HERDR_SUBMIT_MIN_SLEEP=0.6  # herdr-only: minimum per-Enter confirmation budget before polling agent-state after an idle baseline
 FM_BACKEND_ORCA_COMPOSER_LINES=200  # orca-only: terminal-read lines scanned to locate the composer row for submit verification
@@ -341,8 +353,14 @@ FM_GUARD_CONTINUE_LINE='This is a supervision warning only; the guarded operatio
 FM_POLL=15              # seconds between watcher poll cycles
 FM_HEARTBEAT=600        # base seconds between heartbeat scans; no-change heartbeats are absorbed while idle
 FM_HEARTBEAT_MAX=7200   # heartbeat backoff cap
-FM_CHECK_INTERVAL=300   # seconds between slow checks (merge polls or the X-mode poll shim)
+FM_CHECK_INTERVAL=300   # base seconds between slow checks (merge polls, the X-mode poll shim, or an armed observation poll), and the interval a check that declares none runs at; an armed observation session speeds the SWEEP up fleet-wide through config/observe.env until it is stopped, and the fastest cadence wins, but a check declaring "# fm-check-interval: <secs>" still runs no more often than that (bin/fm-watch.sh's header owns the check contract)
 FM_CHECK_TIMEOUT=30     # seconds allowed per slow check script
+FM_OBSERVE_SOURCE_TIMEOUT=10    # seconds allowed for an observation session's cmd: source, so a misconfigured source cannot strangle the watcher
+FM_OBSERVE_MAX_BYTES=262144     # newest bytes of a sampled log window kept, so one burst cannot blow up a payload
+FM_OBSERVE_PENDING_KEEP=20      # per-session finding payloads kept under state/observe-<project>/pending/; the oldest are pruned
+FM_OBSERVE_REPEAT_COOLDOWN=900  # seconds an already-reported observation finding stays absorbed before it may wake firstmate again
+FM_OBSERVE_LEDGER_LINES=1000    # normalized matched lines kept in a session's repeat-suppression ledger; the newest survive
+FM_OBSERVE_MISSING_GRACE=120    # seconds an observed project must be continuously missing - every recorded pid dead and discovery finding nothing - before its stop is declared, so a process manager's restart gap is never mistaken for a death
 FM_CODEX_WATCH_CHECKPOINT=180   # seconds per foreground watcher checkpoint in Codex primary supervision
 FM_CREW_STATE_NM_TIMEOUT=10   # seconds allowed per no-mistakes query inside fm-crew-state.sh
 FM_CREW_STATE_RUNS_LIMIT=200  # recent no-mistakes runs rows scanned when cross-branch attribution falls back from axi status
