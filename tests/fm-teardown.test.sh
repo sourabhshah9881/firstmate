@@ -1263,6 +1263,58 @@ SH
   pass "herdr teardown removes pane-owned escalation dedupe state"
 }
 
+# The exact claude Stop hook fm-spawn installs for this task, keyed to the task's
+# turn-ended path under the case's state dir (STATE_REAL matches teardown's own
+# `cd "$STATE" && pwd -P`).
+task_turnend_hook_json() {
+  local case_dir=$1 state_real
+  state_real=$(cd "$case_dir/state" && pwd -P)
+  printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"touch '\''%s'\''"}]}]}}\n' \
+    "$state_real/task-x1.turn-ended"
+}
+
+install_claude_hook() {  # <dir> <content>
+  mkdir -p "$1/.claude"
+  printf '%s' "$2" > "$1/.claude/settings.local.json"
+}
+
+test_teardown_removes_matching_turnend_hook() {
+  local case_dir hook
+  case_dir=$(make_case turnend-hook-remove)
+  write_meta "$case_dir" local-only ship
+  hook=$(task_turnend_hook_json "$case_dir")
+  # The task worktree carries our hook, and (simulating fm-spawn's now-fixed
+  # server-cwd misrecord) the project's own primary checkout does too.
+  install_claude_hook "$case_dir/wt" "$hook"
+  install_claude_hook "$case_dir/project" "$hook"
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "turnend-hook-remove: forced teardown failed"
+  assert_absent "$case_dir/wt/.claude/settings.local.json" \
+    "turnend-hook-remove: teardown left our hook in the worktree"
+  assert_absent "$case_dir/project/.claude/settings.local.json" \
+    "turnend-hook-remove: teardown left our hook mis-installed in the primary checkout"
+  pass "teardown removes the task's own turn-end hook from the worktree and a mis-installed primary copy"
+}
+
+test_teardown_preserves_foreign_claude_settings() {
+  local case_dir foreign
+  case_dir=$(make_case turnend-hook-preserve)
+  write_meta "$case_dir" local-only ship
+  # A captain-owned settings.local.json at the primary checkout: same filename,
+  # NOT our hook. The content guard must leave it untouched.
+  foreign='{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo captain owns this"}]}]}}'
+  install_claude_hook "$case_dir/project" "$foreign"
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "turnend-hook-preserve: forced teardown failed"
+  assert_present "$case_dir/project/.claude/settings.local.json" \
+    "turnend-hook-preserve: teardown deleted a captain settings file it did not write"
+  [ "$(cat "$case_dir/project/.claude/settings.local.json")" = "$foreign" ] \
+    || fail "turnend-hook-preserve: teardown altered the captain settings file"
+  pass "teardown never removes a same-named settings file whose content is not the exact hook it wrote"
+}
+
 test_local_only_fork_remote_allows
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
@@ -1272,6 +1324,8 @@ test_no_mistakes_origin_remote_allows
 test_no_mistakes_truly_unpushed_refuses
 test_local_only_force_overrides_unpushed
 test_herdr_teardown_clears_escalation_marker
+test_teardown_removes_matching_turnend_hook
+test_teardown_preserves_foreign_claude_settings
 test_squash_merged_branch_deleted_allows
 test_squash_merged_pr_allows_when_head_ancestor_of_pr_head
 test_no_pr_recorded_discovers_merged_pr_by_branch_allows

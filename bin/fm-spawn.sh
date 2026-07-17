@@ -666,6 +666,31 @@ real_path_or_raw() {  # <path>
   fi
 }
 
+# The physically-resolved git common dir of a repo/worktree, or empty on any
+# error. All linked worktrees of one repository share a single common dir, so
+# comparing it is how the poll below proves a candidate pane path is a worktree
+# of THIS project's repository and not some unrelated checkout. git prints the
+# common dir relative to its own -C dir, so resolve it against that dir before
+# canonicalizing.
+git_common_dir_real() {  # <dir>
+  local dir=$1 cdir
+  cdir=$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null) || return 1
+  [ -n "$cdir" ] || return 1
+  case "$cdir" in
+    /*) ;;
+    *) cdir="$dir/$cdir" ;;
+  esac
+  (cd "$cdir" 2>/dev/null && pwd -P) || return 1
+}
+
+# The physically-resolved worktree root containing <dir>, or empty on any error.
+git_worktree_top_real() {  # <dir>
+  local dir=$1 top
+  top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [ -n "$top" ] || return 1
+  (cd "$top" 2>/dev/null && pwd -P) || return 1
+}
+
 # Session-provider container-ensure + task creation. tmux stays exactly as P1
 # left it (same session-name / new-window sequence, see bin/backends/tmux.sh);
 # a herdr spawn goes through the version-gated, workspace-per-HOME,
@@ -835,26 +860,50 @@ spawn_send_key() {  # <target> <key>
   esac
 }
 if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
+  # The project's git common dir, the identity every linked worktree of this
+  # repository shares. A candidate pane path is only accepted below when it
+  # proves to be a worktree of THIS common dir.
+  PROJ_COMMON_REAL=$(git_common_dir_real "$PROJ_ABS") || {
+    echo "error: cannot resolve git common dir for project $PROJ_ABS; refusing to spawn without a way to prove the worktree" >&2
+    exit 1
+  }
+
   spawn_send_text_line "$WT_TARGET" 'treehouse get'
 
-  # Wait for the treehouse subshell: the pane's cwd moves from the project to the worktree.
+  # Wait for the treehouse subshell to enter the worktree, and accept a pane cwd
+  # only on POSITIVE PROOF: it must be a git worktree ROOT whose common dir is
+  # this project's. For ~1s after a new tmux window opens, the pane reports the
+  # tmux SERVER's cwd rather than the `-c` start dir; that path also differs from
+  # the project, so the old "first path that differs from the project" rule would
+  # latch onto the server cwd - a different checkout entirely - and record it as
+  # the worktree, mis-installing the crew's turn-end hook into whatever directory
+  # the server sat in (the primary, or a foreign fleet home). A treehouse worktree
+  # satisfies both proofs; the server cwd (a separate clone or a non-worktree) fails
+  # the common-dir match, so we keep polling until the real worktree appears.
   # Target the stable window id, not the name: if the name is ever lost (e.g. an
   # automatic-rename slips through), display-message -t <bad-name> falls back to the
   # active client's window, which would misread firstmate's OWN pane path as the
-  # worktree and tangle a hook into the primary checkout. The window id never lies.
-  # Compare against PROJ_ABS_REAL (physical), not PROJ_ABS: a symlinked project
-  # prefix would otherwise make the pane's OS-level cwd read differ from
-  # PROJ_ABS on the very first poll, before the pane has actually moved.
+  # worktree. The window id never lies. The PROJ_ABS_REAL guard keeps the poll
+  # from latching onto the pane before treehouse get cd's away (the project itself
+  # is a worktree root of this same common dir, so the proofs alone would accept it).
   for _ in $(seq 1 60); do
     p=$(spawn_current_path "$WT_TARGET" || true)
-    if [ -n "$p" ] && [ "$(real_path_or_raw "$p")" != "$PROJ_ABS_REAL" ]; then
-      WT="$p"
-      break
+    if [ -n "$p" ]; then
+      p_real=$(real_path_or_raw "$p")
+      if [ "$p_real" != "$PROJ_ABS_REAL" ]; then
+        cand_top=$(git_worktree_top_real "$p" || true)
+        cand_common=$(git_common_dir_real "$p" || true)
+        if [ -n "$cand_top" ] && [ "$cand_top" = "$p_real" ] \
+          && [ -n "$cand_common" ] && [ "$cand_common" = "$PROJ_COMMON_REAL" ]; then
+          WT="$p"
+          break
+        fi
+      fi
     fi
     sleep 1
   done
   if [ -z "$WT" ]; then
-    echo "error: treehouse get did not enter a worktree within 60s; inspect window $T" >&2
+    echo "error: treehouse get did not enter a proven worktree of $PROJ_ABS within 60s; inspect window $T" >&2
     exit 1
   fi
 
