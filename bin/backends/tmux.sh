@@ -54,17 +54,30 @@ fm_backend_tmux_send_text_submit() {  # <target> <text> <retries> <enter-sleep> 
   fm_tmux_submit_core "$@"
 }
 
-# fm_backend_tmux_container_ensure: reuse the current tmux session when
-# firstmate itself runs inside tmux, else ensure a dedicated detached
-# "firstmate" session exists. Mirrors fm-spawn.sh's container-ensure block;
-# prints the resolved session name.
+# fm_backend_tmux_container_ensure: resolve the session crew windows land in,
+# ALWAYS distinct from the session firstmate/the captain sit in. The console
+# must never move into a crew window (window cycling or a session restart would
+# otherwise drop the captain's console into a crew worktree), so crews route to
+# a dedicated "<base>-crews" session: base is firstmate's own session name when
+# it runs inside tmux, else the literal "firstmate". FM_CREW_TMUX_SESSION
+# overrides the whole name for operators who want a fixed crew session. The
+# session is created detached on first use and reused afterward; prints its
+# name. `=name` forces exact-match session resolution so has-session never
+# prefix-matches a differently-named live session.
 fm_backend_tmux_container_ensure() {
-  if [ -n "${TMUX:-}" ]; then
-    tmux display-message -p '#S'
+  local base ses
+  if [ -n "${FM_CREW_TMUX_SESSION:-}" ]; then
+    ses=$FM_CREW_TMUX_SESSION
   else
-    tmux has-session -t firstmate 2>/dev/null || tmux new-session -d -s firstmate
-    printf 'firstmate'
+    if [ -n "${TMUX:-}" ]; then
+      base=$(tmux display-message -p '#S')
+    else
+      base=firstmate
+    fi
+    ses="${base}-crews"
   fi
+  tmux has-session -t "=$ses" 2>/dev/null || tmux new-session -d -s "$ses"
+  printf '%s' "$ses"
 }
 
 # fm_backend_tmux_create_task: create the task's window in <proj-abs>,
