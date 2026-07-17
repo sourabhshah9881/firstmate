@@ -31,6 +31,8 @@ Otherwise it requires `fm_watcher_healthy <state-dir> <watch-path> [grace-second
 That is the same identity-matched live lock and fresh beacon check used by `bin/fm-watch-arm.sh`.
 A stale beacon blocks even if a watcher pid is still live.
 A fresh leftover beacon blocks if the watcher lock is missing, dead, or identity-mismatched.
+The lock identity is wall-clock independent where `/proc` exists: `bin/fm-wake-lib.sh`'s `fm_pid_identity` owns the mechanism (the boot-tick start counter, with the legacy `lstart` form still accepted for locks recorded before the change).
+That matters because ps derives `lstart` from `/proc/stat`'s btime, which shifts with NTP/WSL2 wall-clock steps - observed 2026-07-16 on a WSL2 claude primary, where this guard blocked nearly every turn end against a genuinely healthy watcher while `fm-guard.sh`'s beacon-only view stayed green.
 
 `FM_STATE_OVERRIDE` wins over `FM_HOME/state`, and `FM_HOME` wins over repo-root `state/`.
 `FM_GUARD_GRACE` controls the beacon freshness window and defaults to 300 seconds.

@@ -23,7 +23,32 @@ fm_pid_alive() {
   kill -0 "$pid" 2>/dev/null
 }
 
-fm_pid_identity() {
+# Wall-clock-independent start token for a live pid where /proc exists (Linux):
+# field 22 of /proc/<pid>/stat, the process start time in clock ticks since boot.
+# The tick counter never changes for the life of the process, whatever the wall
+# clock does. ps's lstart derives the same instant from /proc/stat's btime, which
+# the kernel recomputes from the CURRENT wall clock on every read - so an NTP or
+# WSL2 clock step shifts every live process's reported lstart and breaks identity
+# comparisons recorded before the step (the 2026-07-16 turnend-guard false-alarm
+# incident: bin/fm-turnend-guard.sh blocked healthy turns all afternoon while
+# bin/fm-guard.sh's beacon-only view stayed green). The comm field (field 2) can
+# contain spaces and parens, so parsing strips through the LAST ')' first; the
+# original field 22 is then field 20 of the remainder. Returns 1 with no output
+# when /proc is unavailable (macOS) or unreadable.
+fm_pid_start_ticks() {
+  local pid=$1 rest
+  [ -r "/proc/$pid/stat" ] || return 1
+  rest=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null) || return 1
+  rest=$(printf '%s\n' "$rest" | awk '{print $20}')
+  case "$rest" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$rest"
+}
+
+# The original lstart-based identity, kept as the no-/proc (macOS) form and as
+# the legacy comparison fallback in fm_watcher_lock_matches_pid below.
+fm_pid_identity_lstart() {
   local pid=$1 out
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
@@ -34,6 +59,26 @@ fm_pid_identity() {
   out=$(LC_ALL=C ps -p "$pid" -o lstart= -o command= 2>/dev/null) || return 1
   [ -n "$out" ] || return 1
   printf '%s\n' "$out" | sed 's/^[[:space:]]*//'
+}
+
+# One identity line for a live pid, stable for the process's whole life on the
+# recording host. On Linux it is "boot-ticks <ticks> <command>", immune to wall
+# clock steps (see fm_pid_start_ticks); where /proc is unavailable it falls back
+# to the lstart form. Writers and checkers must both go through this function so
+# the recorded and recomputed forms always agree.
+fm_pid_identity() {
+  local pid=$1 ticks cmd
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if ticks=$(fm_pid_start_ticks "$pid"); then
+    cmd=$(LC_ALL=C ps -p "$pid" -o command= 2>/dev/null) || return 1
+    [ -n "$cmd" ] || return 1
+    cmd=$(printf '%s\n' "$cmd" | sed 's/^[[:space:]]*//')
+    printf 'boot-ticks %s %s\n' "$ticks" "$cmd"
+    return 0
+  fi
+  fm_pid_identity_lstart "$pid"
 }
 
 fm_path_mtime() {
@@ -60,6 +105,12 @@ fm_watcher_lock_matches_pid() {
   [ "$lock_path" = "$watch_path" ] || return 1
   [ -n "$lock_identity" ] || return 1
   current_identity=$(fm_pid_identity "$pid") || return 1
+  [ "$current_identity" = "$lock_identity" ] && return 0
+  # Upgrade path: a watcher armed before the boot-ticks identity recorded the
+  # lstart form. Accept an exact lstart match too, so a live pre-upgrade watcher
+  # is not read as identity-mismatched (and alarmed or lock-cleared) until its
+  # next natural restart rewrites the lock in the current form.
+  current_identity=$(fm_pid_identity_lstart "$pid") || return 1
   [ "$current_identity" = "$lock_identity" ]
 }
 

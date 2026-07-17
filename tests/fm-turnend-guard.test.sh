@@ -270,6 +270,91 @@ test_hook_blocks_with_live_lock_and_stale_beacon() {
   pass "fm-turnend-guard: blocks on a live watcher lock with an ancient beacon"
 }
 
+# THE 2026-07-16 turnend-guard-flap regression. The hook's predicate requires an
+# identity-matched watcher lock; the identity used to be ps's lstart, which the
+# kernel derives from /proc/stat's btime - a value recomputed from the CURRENT
+# wall clock on every read. An NTP/WSL2 clock step therefore shifted every live
+# process's reported lstart, the recorded lock identity stopped matching a
+# GENUINELY healthy watcher, and the hook blocked nearly every turn end while
+# fm-guard.sh's beacon-only view stayed green. The fake ps below shifts its
+# reported lstart on every call, simulating those steps; the identity must come
+# from the boot-tick counter instead, so the hook stays silent and agrees with
+# fm-guard.sh.
+test_hook_immune_to_wall_clock_steps() {
+  local dir fakebin counter pid identity out status guard_out guard_status
+  if [ ! -r /proc/self/stat ]; then
+    pass "fm-turnend-guard: clock-step immunity (skipped: no /proc on this host)"
+    return
+  fi
+  dir=$(make_primary_dir "$TMP_ROOT/hook-clock-step")
+  : > "$dir/state/task1.meta"
+  fakebin=$(fm_fakebin "$TMP_ROOT/hook-clock-step-fake")
+  counter="$TMP_ROOT/hook-clock-step-ps-calls"
+  cat > "$fakebin/ps" <<EOF
+#!/usr/bin/env bash
+# Fake ps: the reported lstart shifts +2s on every call, the way a wall-clock
+# step shifts /proc/stat btime between two reads of the SAME live process. The
+# command column stays stable, exactly as it does for a real process.
+n=\$(cat "$counter" 2>/dev/null || echo 0)
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$counter"
+has_lstart=0
+for a in "\$@"; do [ "\$a" = "lstart=" ] && has_lstart=1; done
+if [ "\$has_lstart" = 1 ]; then
+  printf 'Thu Jul 16 12:00:%02d 2026 fake-watcher command\n' "\$(( (2 * n) % 60 ))"
+else
+  printf 'fake-watcher command\n'
+fi
+EOF
+  chmod +x "$fakebin/ps"
+  sleep 60 &
+  pid=$!
+  identity=$(PATH="$fakebin:$PATH" watcher_identity "$dir" "$pid") || {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "could not identify live watcher holder through the clock-stepping ps"
+  }
+  record_watcher_lock "$dir" "$pid" "$identity"
+  touch "$dir/state/.last-watcher-beat"
+  out=$(printf '{"stop_hook_active":false}' | CLAUDECODE=1 FM_HOME="$(cd "$dir" && pwd)" PATH="$fakebin:$PATH" bash "$dir/bin/fm-turnend-guard.sh" 2>&1); status=$?
+  guard_out=$(FM_STATE_OVERRIDE="$dir/state" FM_ROOT_OVERRIDE="$dir" PATH="$fakebin:$PATH" bash "$ROOT/bin/fm-guard.sh" 2>&1); guard_status=$?
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  expect_code 0 "$status" "hook must stay silent for a healthy watcher across wall-clock steps"
+  [ -z "$out" ] || fail "hook alarmed a healthy watcher because the clock stepped: $out"
+  expect_code 0 "$guard_status" "fm-guard.sh must read the same scenario as healthy"
+  assert_not_contains "$guard_out" "WATCHER DOWN" "the two predicates must agree on a healthy watcher"
+  case "$identity" in
+    boot-ticks\ *) ;;
+    *) fail "identity is not the wall-clock-independent boot-ticks form on a /proc host: $identity" ;;
+  esac
+  pass "fm-turnend-guard: identity survives wall-clock steps (boot-ticks, not lstart), agreeing with fm-guard.sh"
+}
+
+# Upgrade path: a watcher armed BEFORE the boot-ticks identity recorded the
+# legacy lstart form in its lock. The hook must keep accepting that live watcher
+# until its next natural restart rewrites the lock, not alarm it as mismatched.
+test_hook_accepts_legacy_lstart_lock_identity() {
+  local dir pid identity out status
+  dir=$(make_primary_dir "$TMP_ROOT/hook-legacy-identity")
+  : > "$dir/state/task1.meta"
+  sleep 60 &
+  pid=$!
+  identity=$(FM_STATE_OVERRIDE="$dir/state" bash -c '. "$1"; fm_pid_identity_lstart "$2"' _ "$dir/bin/fm-wake-lib.sh" "$pid") || {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "could not compute the legacy lstart identity for a live holder"
+  }
+  record_watcher_lock "$dir" "$pid" "$identity"
+  touch "$dir/state/.last-watcher-beat"
+  out=$(run_hook "$dir" false); status=$?
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  expect_code 0 "$status" "hook must accept a live watcher recorded with the legacy lstart identity"
+  [ -z "$out" ] || fail "hook alarmed a live watcher over the legacy identity form: $out"
+  pass "fm-turnend-guard: a pre-upgrade lstart lock identity is still accepted for a live watcher"
+}
+
 test_hook_blocks_when_unhealthy_in_primary() {
   local dir out status
   dir=$(make_primary_dir "$TMP_ROOT/hook-block")
@@ -926,6 +1011,8 @@ test_hook_blocks_when_fresh_beacon_has_no_live_lock
 test_hook_blocks_when_dead_lock_has_fresh_beacon
 test_hook_silent_with_live_lock_and_fresh_beacon
 test_hook_blocks_with_live_lock_and_stale_beacon
+test_hook_immune_to_wall_clock_steps
+test_hook_accepts_legacy_lstart_lock_identity
 test_hook_blocks_when_unhealthy_in_primary
 test_hook_blocks_from_fm_home_state
 test_hook_x_mode_reason_sources_cadence
