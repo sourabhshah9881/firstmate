@@ -202,6 +202,40 @@ remove_our_claude_stop_hook() {  # <dir>
   fi
 }
 
+# Same content-exact guard as remove_our_claude_stop_hook, for the opencode
+# turn-end plugin fm-spawn installs at <dir>/.opencode/plugins/fm-turn-end.js.
+remove_our_opencode_hook() {  # <dir>
+  local dir=$1 f expected
+  [ -n "$dir" ] || return 0
+  f="$dir/.opencode/plugins/fm-turn-end.js"
+  [ -f "$f" ] || return 0
+  # shellcheck disable=SC2016  # single quotes are deliberate: the $ and backticks are literal plugin text, matched byte-for-byte against what fm-spawn wrote.
+  expected=$(printf 'export const FmTurnEnd = async ({ $ }) => ({\n  event: async ({ event }) => {\n    if (event.type === "session.idle") await $`touch %s`\n  },\n})' "$TURNEND_PATH")
+  if [ "$(cat "$f" 2>/dev/null)" = "$expected" ]; then
+    rm -f "$f"
+  fi
+}
+
+# Same content-exact guard, for the grok worktree pointer fm-spawn writes at
+# <dir>/.fm-grok-turnend as a single "token=<token>" line, where <token> is this
+# task's grok-turnend-token. The global auth file it points at is reclaimed
+# separately by remove_grok_turnend_auth.
+remove_our_grok_pointer() {  # <dir>
+  local dir=$1 f token
+  [ -n "$dir" ] || return 0
+  f="$dir/.fm-grok-turnend"
+  [ -f "$f" ] || return 0
+  token=$(cat "$STATE/$ID.grok-turnend-token" 2>/dev/null || true)
+  case "$token" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  if [ "$(cat "$f" 2>/dev/null)" = "token=$token" ]; then
+    rm -f "$f"
+  fi
+}
+# pi and codex crew tasks install no worktree-resident turn-end file (pi's
+# extension lives at state/<id>.pi-ext.ts, removed by the state cleanup below;
+# codex's turn-end rides the launch command), so there is nothing to sweep for
+# them.
+
 # Resolve the PR number for a worktree branch via gh-axi. Echoes the number on a
 # single match and returns 0; returns non-zero on no match or any lookup failure,
 # so the caller treats it as "no PR found" (fail-safe).
@@ -1066,15 +1100,19 @@ if [ "$KIND" = secondmate ]; then
   remove_firstmate_home "$HOME_PATH" "secondmate home" "$ID"
   remove_secondmate_registry_entry "$ID"
 fi
-# Sweep the primary checkouts for a turn-end hook this task's spawn mis-installed
-# into them (the server-cwd worktree-discovery race, now fixed in fm-spawn). The
-# content guard removes only our own exact hook, so a captain settings file at the
-# same path is never touched; a clean fleet is a no-op. Covers a hook stranded in
-# the project's own checkout or in the firstmate repo root, which no per-worktree
-# cleanup above would reach.
+# Sweep the primary checkouts for any turn-end hook this task's spawn mis-installed
+# into them (the server-cwd worktree-discovery race, now fixed in fm-spawn) - claude,
+# opencode, and the grok pointer alike. Each content guard removes only our own exact
+# hook, so a captain file at the same path is never touched; a clean fleet is a no-op.
+# Covers a hook stranded in the project's own checkout or in the firstmate repo root,
+# which no per-worktree cleanup above would reach.
 if [ "$KIND" != secondmate ]; then
   remove_our_claude_stop_hook "$PROJ"
   remove_our_claude_stop_hook "$FM_ROOT"
+  remove_our_opencode_hook "$PROJ"
+  remove_our_opencode_hook "$FM_ROOT"
+  remove_our_grok_pointer "$PROJ"
+  remove_our_grok_pointer "$FM_ROOT"
 fi
 remove_grok_turnend_auth "$STATE" "$ID"
 fm_backend_clear_transition "$BACKEND" "$STATE" "$T" || true

@@ -1278,33 +1278,70 @@ install_claude_hook() {  # <dir> <content>
   printf '%s' "$2" > "$1/.claude/settings.local.json"
 }
 
+# The exact opencode turn-end plugin fm-spawn installs for this task.
+task_turnend_opencode_js() {
+  local case_dir=$1 state_real
+  state_real=$(cd "$case_dir/state" && pwd -P)
+  # shellcheck disable=SC2016  # single quotes are deliberate: the $ and backticks are literal plugin text matching fm-spawn's heredoc.
+  printf 'export const FmTurnEnd = async ({ $ }) => ({\n  event: async ({ event }) => {\n    if (event.type === "session.idle") await $`touch %s`\n  },\n})\n' \
+    "$state_real/task-x1.turn-ended"
+}
+
+install_opencode_hook() {  # <dir> <content>
+  mkdir -p "$1/.opencode/plugins"
+  printf '%s' "$2" > "$1/.opencode/plugins/fm-turn-end.js"
+}
+
+# The exact grok pointer fm-spawn writes for this task, plus the token file its
+# content is matched against.
+install_grok_pointer() {  # <dir> <content>
+  printf '%s' "$2" > "$1/.fm-grok-turnend"
+}
+seed_grok_token() {  # <case_dir> <token>
+  printf '%s\n' "$2" > "$1/state/task-x1.grok-turnend-token"
+}
+
 test_teardown_removes_matching_turnend_hook() {
-  local case_dir hook
+  local case_dir hook opencode_js
   case_dir=$(make_case turnend-hook-remove)
   write_meta "$case_dir" local-only ship
   hook=$(task_turnend_hook_json "$case_dir")
+  opencode_js=$(task_turnend_opencode_js "$case_dir")
+  seed_grok_token "$case_dir" fm.abcdef012345
   # The task worktree carries our hook, and (simulating fm-spawn's now-fixed
-  # server-cwd misrecord) the project's own primary checkout does too.
+  # server-cwd misrecord) the project's own primary checkout does too, for every
+  # worktree-resident harness hook type.
   install_claude_hook "$case_dir/wt" "$hook"
   install_claude_hook "$case_dir/project" "$hook"
+  install_opencode_hook "$case_dir/project" "$opencode_js"
+  install_grok_pointer "$case_dir/project" "token=fm.abcdef012345"
 
   run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
     || fail "turnend-hook-remove: forced teardown failed"
   assert_absent "$case_dir/wt/.claude/settings.local.json" \
     "turnend-hook-remove: teardown left our hook in the worktree"
   assert_absent "$case_dir/project/.claude/settings.local.json" \
-    "turnend-hook-remove: teardown left our hook mis-installed in the primary checkout"
-  pass "teardown removes the task's own turn-end hook from the worktree and a mis-installed primary copy"
+    "turnend-hook-remove: teardown left our claude hook mis-installed in the primary checkout"
+  assert_absent "$case_dir/project/.opencode/plugins/fm-turn-end.js" \
+    "turnend-hook-remove: teardown left our opencode hook mis-installed in the primary checkout"
+  assert_absent "$case_dir/project/.fm-grok-turnend" \
+    "turnend-hook-remove: teardown left our grok pointer mis-installed in the primary checkout"
+  pass "teardown removes the task's own turn-end hooks from the worktree and mis-installed primary copies"
 }
 
 test_teardown_preserves_foreign_claude_settings() {
-  local case_dir foreign
+  local case_dir foreign foreign_js foreign_grok
   case_dir=$(make_case turnend-hook-preserve)
   write_meta "$case_dir" local-only ship
-  # A captain-owned settings.local.json at the primary checkout: same filename,
-  # NOT our hook. The content guard must leave it untouched.
+  seed_grok_token "$case_dir" fm.abcdef012345
+  # Captain-owned files at the primary checkout: same filenames, NOT our hooks.
+  # Each content guard must leave them untouched.
   foreign='{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo captain owns this"}]}]}}'
+  foreign_js='export const CaptainPlugin = async () => ({})'
+  foreign_grok='token=fm.999999999999'
   install_claude_hook "$case_dir/project" "$foreign"
+  install_opencode_hook "$case_dir/project" "$foreign_js"
+  install_grok_pointer "$case_dir/project" "$foreign_grok"
 
   run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
     || fail "turnend-hook-preserve: forced teardown failed"
@@ -1312,7 +1349,15 @@ test_teardown_preserves_foreign_claude_settings() {
     "turnend-hook-preserve: teardown deleted a captain settings file it did not write"
   [ "$(cat "$case_dir/project/.claude/settings.local.json")" = "$foreign" ] \
     || fail "turnend-hook-preserve: teardown altered the captain settings file"
-  pass "teardown never removes a same-named settings file whose content is not the exact hook it wrote"
+  assert_present "$case_dir/project/.opencode/plugins/fm-turn-end.js" \
+    "turnend-hook-preserve: teardown deleted a captain opencode plugin it did not write"
+  [ "$(cat "$case_dir/project/.opencode/plugins/fm-turn-end.js")" = "$foreign_js" ] \
+    || fail "turnend-hook-preserve: teardown altered the captain opencode plugin"
+  assert_present "$case_dir/project/.fm-grok-turnend" \
+    "turnend-hook-preserve: teardown deleted a captain grok pointer it did not write"
+  [ "$(cat "$case_dir/project/.fm-grok-turnend")" = "$foreign_grok" ] \
+    || fail "turnend-hook-preserve: teardown altered the captain grok pointer"
+  pass "teardown never removes a same-named hook file whose content is not the exact hook it wrote"
 }
 
 test_local_only_fork_remote_allows
