@@ -81,6 +81,22 @@ fm_pid_identity() {
   fm_pid_identity_lstart "$pid"
 }
 
+# Compare a recorded identity line against a live pid. Accepts the current
+# fm_pid_identity form first, then an exact fm_pid_identity_lstart match as the
+# one-time upgrade path: a lock recorded before the boot-ticks identity holds
+# the lstart form, and a live pre-upgrade owner must not be read as
+# identity-mismatched (and alarmed, lock-cleared, or duplicated) until its next
+# natural restart rewrites the lock in the current form. Every recorded-identity
+# check must go through this helper so the fallback logic has one owner.
+fm_pid_identity_matches() {
+  local pid=$1 recorded=$2 current
+  [ -n "$recorded" ] || return 1
+  current=$(fm_pid_identity "$pid") || return 1
+  [ "$current" = "$recorded" ] && return 0
+  current=$(fm_pid_identity_lstart "$pid") || return 1
+  [ "$current" = "$recorded" ]
+}
+
 fm_path_mtime() {
   if [ "$(uname)" = Darwin ]; then
     stat -f %m "$1" 2>/dev/null
@@ -96,22 +112,14 @@ fm_path_age() {
 }
 
 fm_watcher_lock_matches_pid() {
-  local state=$1 watch_path=$2 pid=$3 home=${4:-$FM_HOME} lockdir lock_home lock_path lock_identity current_identity
+  local state=$1 watch_path=$2 pid=$3 home=${4:-$FM_HOME} lockdir lock_home lock_path lock_identity
   lockdir="$state/.watch.lock"
   lock_home=$(cat "$lockdir/fm-home" 2>/dev/null || true)
   lock_path=$(cat "$lockdir/watcher-path" 2>/dev/null || true)
   lock_identity=$(cat "$lockdir/pid-identity" 2>/dev/null || true)
   [ "$lock_home" = "$home" ] || return 1
   [ "$lock_path" = "$watch_path" ] || return 1
-  [ -n "$lock_identity" ] || return 1
-  current_identity=$(fm_pid_identity "$pid") || return 1
-  [ "$current_identity" = "$lock_identity" ] && return 0
-  # Upgrade path: a watcher armed before the boot-ticks identity recorded the
-  # lstart form. Accept an exact lstart match too, so a live pre-upgrade watcher
-  # is not read as identity-mismatched (and alarmed or lock-cleared) until its
-  # next natural restart rewrites the lock in the current form.
-  current_identity=$(fm_pid_identity_lstart "$pid") || return 1
-  [ "$current_identity" = "$lock_identity" ]
+  fm_pid_identity_matches "$pid" "$lock_identity"
 }
 
 FM_WATCHER_HEALTHY_PID=

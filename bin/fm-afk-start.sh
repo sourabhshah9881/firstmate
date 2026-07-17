@@ -82,11 +82,13 @@ daemon_lock_owner() {
 }
 
 daemon_pid_matches() {
-  local pid=$1 owner=$2 identity current command
+  local pid=$1 owner=$2 identity command
   identity=$(cat "$owner/pid-identity" 2>/dev/null || true)
   if [ -n "$identity" ]; then
-    current=$(fm_pid_identity "$pid") || return 1
-    [ "$current" = "$identity" ]
+    # fm_pid_identity_matches also accepts the legacy lstart form, so a live
+    # daemon armed before the boot-ticks identity is honored until its natural
+    # restart instead of being lock-cleared and duplicated.
+    fm_pid_identity_matches "$pid" "$identity"
     return
   fi
   command=$(ps -p "$pid" -o command= 2>/dev/null || true)

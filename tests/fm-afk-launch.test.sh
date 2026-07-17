@@ -163,6 +163,47 @@ unit_stop_rejects_reused_pid() {
   rm -rf "$st"
 }
 
+# Upgrade path: locks recorded before the boot-ticks identity hold the legacy
+# lstart form. A live pre-upgrade daemon must still be SIGTERM'd on stop (the
+# escalation flush), and a live pre-upgrade launch-lock holder must still own
+# its lock instead of being treated as stale.
+unit_legacy_lstart_identity_honored() {
+  local st lock marker daemon_pid launch_lock
+  st=$(mktemp -d "${TMPDIR:-/tmp}/fm-afk-legacy-lstart.XXXXXX")
+  mkdir -p "$st/state"
+  date '+%s' > "$st/state/.afk"
+  marker="$st/afk-at-term"
+  bash -c '
+    trap "if [ -f \"$1/state/.afk\" ]; then echo present > \"$2\"; else echo absent > \"$2\"; fi; exit 0" TERM
+    while :; do sleep 0.2; done
+  ' _ "$st" "$marker" &
+  daemon_pid=$!
+  lock="$st/state/.supervise-daemon.lock"
+  mkdir -p "$lock"
+  printf '%s' "$daemon_pid" > "$lock/pid"
+  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_pid_identity_lstart "$daemon_pid" > "$lock/pid-identity" 2>/dev/null ) || true
+  printf 'none\t-\tnative\n' > "$st/state/.afk-daemon-terminal"
+  FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" "$LAUNCH" stop >/dev/null 2>&1
+  if [ "$(cat "$marker" 2>/dev/null || echo missing)" = present ]; then
+    pass "legacy identity: stop still SIGTERMs a live pre-upgrade daemon (flush preserved)"
+  else
+    fail "legacy identity: stop skipped the live pre-upgrade daemon"
+  fi
+  kill "$daemon_pid" 2>/dev/null || true
+  wait "$daemon_pid" 2>/dev/null || true
+
+  launch_lock="$st/state/.afk-launch.lock"
+  mkdir -p "$launch_lock"
+  printf '%s' "$$" > "$launch_lock/pid"
+  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_pid_identity_lstart "$$" > "$launch_lock/pid-identity" 2>/dev/null ) || true
+  if FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" bash -c '. "$1"; fm_afk_launch_lock_owned' _ "$LAUNCH"; then
+    pass "legacy identity: launch lock recorded pre-upgrade is still owned by its live holder"
+  else
+    fail "legacy identity: launch lock recorded pre-upgrade read as stale"
+  fi
+  rm -rf "$st"
+}
+
 unit_failed_start_rolls_back_state() {
   local st
   st=$(mktemp -d "${TMPDIR:-/tmp}/fm-afk-failed-start.XXXXXX")
@@ -864,6 +905,7 @@ unit_clear_stale
 unit_fresh_vs_refresh
 unit_stop_ordering
 unit_stop_rejects_reused_pid
+unit_legacy_lstart_identity_honored
 unit_failed_start_rolls_back_state
 unit_concurrent_start_serialized
 unit_lock_initialization_grace
