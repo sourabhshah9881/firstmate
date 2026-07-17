@@ -275,8 +275,9 @@ signal_reason_is_actionable() {  # <file> ...
 #             pane; the crew is legitimately mid-work on a static-looking pane
 #             (e.g. waiting on CI);
 #   paused  - the crew's authoritative current state is a declared external-wait
-#             pause (paused:), which is EXPECTED to idle;
-#   none    - neither, so the wake must surface (a stopped/finished/parked/failed/
+#             pause (paused:), which is EXPECTED to idle; a failed run-step
+#             reading behind a LAST-LINE declared pause also lands here (below);
+#   none    - neither, so the wake must surface (a stopped/finished/parked/
 #             torn-down/unknown crew, or an unreadable verdict).
 # One fm-crew-state.sh read serves BOTH absorb reasons at once. Reading the state
 # authoritatively (not the status log) is what keeps run-step precedence: a crew
@@ -285,7 +286,7 @@ signal_reason_is_actionable() {  # <file> ...
 # run it only on no-verb signal and first-sighting stale paths, never every wake.
 # FM_CREW_STATE_BIN lets tests stub the verdict.
 crew_absorb_class() {  # <id>
-  local id=$1 line state src
+  local id=$1 line state src statedir
   [ -n "$id" ] || { printf 'none'; return; }
   line=$("$FM_CREW_STATE_BIN" "$id" 2>/dev/null) || true
   case "$line" in state:*) ;; *) printf 'none'; return ;; esac
@@ -294,6 +295,25 @@ crew_absorb_class() {  # <id>
   if [ "$state" = working ]; then
     src=${line#*source: }; src=${src%% *}
     case "$src" in run-step|pane) printf 'working'; return ;; esac
+  fi
+  # A failed run-step reading never outranks an explicitly declared pause: the
+  # external failure that prompts a crew to declare `paused: <reason>` (an
+  # upstream 529 backoff, a vendor outage) typically also kills its no-mistakes
+  # run, so `failed · run-step` is the EXPECTED authoritative reading for the
+  # whole declared wait. Without this, the stale path classes such a crew `none`
+  # and re-surfaces the same idle pane every poll instead of honoring the
+  # bounded FM_PAUSE_RESURFACE_SECS recheck cadence (the live 2026-07-16 case).
+  # Deliberately narrow: only a failed reading defers, and only while the pause
+  # is the crew's LAST declared status event - an active run still reports
+  # working above (starting a run proves the wait ended), a done run still
+  # surfaces (completion is captain-relevant regardless of the pause), and any
+  # later status append ends the deferral.
+  if [ "$state" = failed ]; then
+    statedir=${STATE:-${FM_STATE_OVERRIDE:-}}
+    if [ -n "$statedir" ] && status_is_paused "$(last_status_line "$statedir/$id.status")"; then
+      printf 'paused'
+      return
+    fi
   fi
   printf 'none'
 }
