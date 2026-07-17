@@ -886,7 +886,10 @@ if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   # worktree. The window id never lies. The PROJ_ABS_REAL guard keeps the poll
   # from latching onto the pane before treehouse get cd's away (the project itself
   # is a worktree root of this same common dir, so the proofs alone would accept it).
-  for _ in $(seq 1 60); do
+  # The poll budget is bounded (default 60s) and overridable only so hermetic
+  # tests that never present a provable worktree can reach the timeout quickly.
+  WORKTREE_POLL_SECONDS=${FM_SPAWN_WORKTREE_POLL_SECONDS:-60}
+  for _ in $(seq 1 "$WORKTREE_POLL_SECONDS"); do
     p=$(spawn_current_path "$WT_TARGET" || true)
     if [ -n "$p" ]; then
       p_real=$(real_path_or_raw "$p")
@@ -903,7 +906,7 @@ if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
     sleep 1
   done
   if [ -z "$WT" ]; then
-    echo "error: treehouse get did not enter a proven worktree of $PROJ_ABS within 60s; inspect window $T" >&2
+    echo "error: treehouse get did not enter a proven worktree of $PROJ_ABS within ${WORKTREE_POLL_SECONDS}s; inspect window $T" >&2
     exit 1
   fi
 
