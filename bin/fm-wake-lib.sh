@@ -23,7 +23,32 @@ fm_pid_alive() {
   kill -0 "$pid" 2>/dev/null
 }
 
-fm_pid_identity() {
+# Wall-clock-independent start token for a live pid where /proc exists (Linux):
+# field 22 of /proc/<pid>/stat, the process start time in clock ticks since boot.
+# The tick counter never changes for the life of the process, whatever the wall
+# clock does. ps's lstart derives the same instant from /proc/stat's btime, which
+# the kernel recomputes from the CURRENT wall clock on every read - so an NTP or
+# WSL2 clock step shifts every live process's reported lstart and breaks identity
+# comparisons recorded before the step (the 2026-07-16 turnend-guard false-alarm
+# incident: bin/fm-turnend-guard.sh blocked healthy turns all afternoon while
+# bin/fm-guard.sh's beacon-only view stayed green). The comm field (field 2) can
+# contain spaces and parens, so parsing strips through the LAST ')' first; the
+# original field 22 is then field 20 of the remainder. Returns 1 with no output
+# when /proc is unavailable (macOS) or unreadable.
+fm_pid_start_ticks() {
+  local pid=$1 rest
+  [ -r "/proc/$pid/stat" ] || return 1
+  rest=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null) || return 1
+  rest=$(printf '%s\n' "$rest" | awk '{print $20}')
+  case "$rest" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$rest"
+}
+
+# The original lstart-based identity, kept as the no-/proc (macOS) form and as
+# the legacy comparison fallback in fm_watcher_lock_matches_pid below.
+fm_pid_identity_lstart() {
   local pid=$1 out
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
@@ -34,6 +59,42 @@ fm_pid_identity() {
   out=$(LC_ALL=C ps -p "$pid" -o lstart= -o command= 2>/dev/null) || return 1
   [ -n "$out" ] || return 1
   printf '%s\n' "$out" | sed 's/^[[:space:]]*//'
+}
+
+# One identity line for a live pid, stable for the process's whole life on the
+# recording host. On Linux it is "boot-ticks <ticks> <command>", immune to wall
+# clock steps (see fm_pid_start_ticks); where /proc is unavailable it falls back
+# to the lstart form. Writers and checkers must both go through this function so
+# the recorded and recomputed forms always agree.
+fm_pid_identity() {
+  local pid=$1 ticks cmd
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if ticks=$(fm_pid_start_ticks "$pid"); then
+    cmd=$(LC_ALL=C ps -p "$pid" -o command= 2>/dev/null) || return 1
+    [ -n "$cmd" ] || return 1
+    cmd=$(printf '%s\n' "$cmd" | sed 's/^[[:space:]]*//')
+    printf 'boot-ticks %s %s\n' "$ticks" "$cmd"
+    return 0
+  fi
+  fm_pid_identity_lstart "$pid"
+}
+
+# Compare a recorded identity line against a live pid. Accepts the current
+# fm_pid_identity form first, then an exact fm_pid_identity_lstart match as the
+# one-time upgrade path: a lock recorded before the boot-ticks identity holds
+# the lstart form, and a live pre-upgrade owner must not be read as
+# identity-mismatched (and alarmed, lock-cleared, or duplicated) until its next
+# natural restart rewrites the lock in the current form. Every recorded-identity
+# check must go through this helper so the fallback logic has one owner.
+fm_pid_identity_matches() {
+  local pid=$1 recorded=$2 current
+  [ -n "$recorded" ] || return 1
+  current=$(fm_pid_identity "$pid") || return 1
+  [ "$current" = "$recorded" ] && return 0
+  current=$(fm_pid_identity_lstart "$pid") || return 1
+  [ "$current" = "$recorded" ]
 }
 
 fm_path_mtime() {
@@ -51,16 +112,14 @@ fm_path_age() {
 }
 
 fm_watcher_lock_matches_pid() {
-  local state=$1 watch_path=$2 pid=$3 home=${4:-$FM_HOME} lockdir lock_home lock_path lock_identity current_identity
+  local state=$1 watch_path=$2 pid=$3 home=${4:-$FM_HOME} lockdir lock_home lock_path lock_identity
   lockdir="$state/.watch.lock"
   lock_home=$(cat "$lockdir/fm-home" 2>/dev/null || true)
   lock_path=$(cat "$lockdir/watcher-path" 2>/dev/null || true)
   lock_identity=$(cat "$lockdir/pid-identity" 2>/dev/null || true)
   [ "$lock_home" = "$home" ] || return 1
   [ "$lock_path" = "$watch_path" ] || return 1
-  [ -n "$lock_identity" ] || return 1
-  current_identity=$(fm_pid_identity "$pid") || return 1
-  [ "$current_identity" = "$lock_identity" ]
+  fm_pid_identity_matches "$pid" "$lock_identity"
 }
 
 FM_WATCHER_HEALTHY_PID=

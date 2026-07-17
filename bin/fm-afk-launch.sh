@@ -68,12 +68,14 @@ set +e
 fm_afk_launch_log() { printf 'fm-afk-launch: %s\n' "$*" >&2; }
 
 fm_afk_launch_lock_owned() {
-  local pid expected actual
+  local pid expected
   [ -d "$FM_AFK_LAUNCH_LOCK" ] || return 1
   pid=$(cat "$FM_AFK_LAUNCH_LOCK/pid" 2>/dev/null) || return 1
   expected=$(cat "$FM_AFK_LAUNCH_LOCK/pid-identity" 2>/dev/null) || return 1
-  actual=$(fm_pid_identity "$pid" 2>/dev/null) || return 1
-  [ -n "$expected" ] && [ "$actual" = "$expected" ]
+  # fm_pid_identity_matches also accepts the legacy lstart form, so a launch
+  # lock recorded before the boot-ticks identity is still owned by its live
+  # holder rather than treated as stale and removed.
+  fm_pid_identity_matches "$pid" "$expected" 2>/dev/null
 }
 
 fm_afk_launch_lock_acquire() {

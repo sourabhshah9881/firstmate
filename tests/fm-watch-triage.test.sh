@@ -245,6 +245,41 @@ test_crew_absorb_class_classifier() {
   pass "crew_absorb_class: working/paused/none from one read; crew_is_paused and crew_is_provably_working agree"
 }
 
+# A declared pause wins over a failed run-step reading for absorb purposes: the
+# upstream failure that prompts a crew to append `paused: <reason>` usually also
+# kills its no-mistakes run, so fm-crew-state.sh authoritatively reports
+# `failed · run-step` for the whole declared wait. crew_absorb_class must class
+# that crew paused (bounded recheck cadence), not none (re-surface every poll) -
+# the live 2026-07-16 watcher-pause-vs-failed-run bug. The deferral is narrow:
+# it needs the pause as the LAST status line, and it never masks an active run
+# or a done run.
+test_crew_absorb_class_pause_wins_over_failed_run() {
+  local dir fakebin state
+  dir=$(make_case absorb-class-pause-vs-failed); fakebin="$dir/fakebin"; state="$dir/state"
+  export FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh"
+  export FM_FAKE_CREW_STATE
+  STATE="$state"
+  printf 'working: reproducing\npaused: upstream API 529 backoff, retrying later\n' > "$state/a.status"
+  FM_FAKE_CREW_STATE='state: failed · source: run-step · run failed'
+  [ "$(crew_absorb_class a)" = paused ] || fail "failed run-step outranked a declared last-line pause"
+  crew_is_paused a || fail "crew_is_paused did not honor the pause behind a failed run"
+  # A later non-pause status append ends the deferral: the failure surfaces.
+  printf 'working: retrying now\n' >> "$state/a.status"
+  [ "$(crew_absorb_class a)" = none ] || fail "a superseded pause still masked a failed run"
+  # No status file at all: a failed run stays surfaced.
+  [ "$(crew_absorb_class b)" = none ] || fail "a failed run with no status file classed absorbable"
+  # The pause never masks an ACTIVE run: run-step working still wins.
+  printf 'paused: upstream API 529 backoff\n' > "$state/c.status"
+  FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
+  [ "$(crew_absorb_class c)" = working ] || fail "a declared pause masked an active run"
+  # The pause never masks a DONE run either: completion is captain-relevant.
+  FM_FAKE_CREW_STATE='state: done · source: run-step · checks green'
+  [ "$(crew_absorb_class c)" = none ] || fail "a declared pause masked a finished run"
+  unset FM_FAKE_CREW_STATE
+  unset STATE
+  pass "crew_absorb_class: a last-line declared pause wins over a failed run-step, and only over failed"
+}
+
 # signal_crew_provably_working: a no-verb "signal:" wake is benign ONLY when EVERY
 # task it references is provably working; if any crew has stopped, or no task can be
 # resolved, it surfaces. Files map to ids by stripping .status / .turn-ended.
@@ -610,6 +645,66 @@ test_nonterminal_stale_paused_absorbed_then_resurfaced() {
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the paused re-surface failed"
   grep "$(printf '\tstale\t')" "$drain_out" | grep -F "$window" >/dev/null || fail "paused re-surface was not queued"
   pass "a declared pause is absorbed on first sight, then re-surfaced as a recheck past the threshold, never wedge-escalated"
+}
+
+# The live 2026-07-16 watcher-pause-vs-failed-run case: a crew declared
+# `paused: <reason>` for an upstream 529 backoff, and the same upstream error had
+# already killed its no-mistakes run, so fm-crew-state.sh authoritatively read
+# `failed · run-step`. The pause suppression lost to that reading and the watcher
+# re-surfaced the same idle pane as stale on EVERY poll (~30-60s live) instead of
+# honoring the bounded pause recheck cadence. Phase A reproduces the repeat-poll
+# loop (hash already classified, pre-fix each poll re-surfaced it); Phase B covers
+# first sight of a fresh stale hash. Both must absorb into pause tracking.
+test_nonterminal_stale_paused_wins_over_failed_run() {
+  local dir state fakebin out capture_file window key pane_hash sig pid
+  dir=$(make_case nonterminal-stale-paused-failed-run); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; capture_file="$dir/pane.txt"; window="test:fm-backoff"
+  printf 'idle, backing off after upstream 529' > "$capture_file"
+  printf 'window=%s\nkind=ship\n' "$window" > "$state/backoff.meta"
+  printf 'working: implementing\npaused: upstream API 529 backoff, retrying later\n' > "$state/backoff.status"
+  sig=$(seen_sig "$state/backoff.status"); printf '%s' "$sig" > "$state/.seen-backoff_status"
+  key=$(printf '%s' "$window" | tr ':/.' '___')
+  pane_hash=$(hash_text "idle, backing off after upstream 529")
+  printf '%s' "$pane_hash" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  # The run died with the upstream error, so the authoritative reading is failed.
+  export FM_FAKE_CREW_STATE='state: failed · source: run-step · run failed'
+
+  # Phase A: the repeat-poll shape the incident looped on - this hash was already
+  # classified (.stale-* advanced, pause tracking cleared by the pre-fix surface),
+  # the last status line still declares the pause, and the run still reads failed.
+  # Every poll must keep absorbing into pause tracking, never re-surface.
+  printf '%s' "$pane_hash" > "$state/.stale-$key"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  if ! wait_live "$pid" 30; then
+    reap "$pid"; fail "a declared pause with a failed run re-surfaced on a repeat poll: $(cat "$out")"
+  fi
+  [ ! -s "$out" ] || { reap "$pid"; fail "paused-with-failed-run printed a wake reason on repeat polls: $(cat "$out")"; }
+  [ ! -s "$state/.wake-queue" ] || { reap "$pid"; fail "paused-with-failed-run enqueued a stale wake on repeat polls"; }
+  [ -e "$state/.paused-$key" ] || { reap "$pid"; fail "paused-with-failed-run did not enter pause tracking"; }
+  [ ! -e "$state/.stale-since-$key" ] || { reap "$pid"; fail "paused-with-failed-run started the wedge timer"; }
+  reap "$pid"
+
+  # Phase B: first sight of a fresh stale hash with the same pause + failed run
+  # must absorb the same way, not surface.
+  rm -f "$state/.stale-$key" "$state/.paused-$key" "$state/.paused-rechecked-$key"
+  : > "$out"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  if ! wait_live "$pid" 30; then
+    reap "$pid"; fail "a declared pause with a failed run surfaced on first sight: $(cat "$out")"
+  fi
+  [ ! -s "$out" ] || { reap "$pid"; fail "first-sight paused-with-failed-run printed a wake reason: $(cat "$out")"; }
+  [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$pane_hash" ] || { reap "$pid"; fail "stale suppressor not advanced on paused absorb"; }
+  [ -e "$state/.paused-$key" ] || { reap "$pid"; fail "first-sight paused-with-failed-run did not enter pause tracking"; }
+  reap "$pid"
+  unset FM_FAKE_CREW_STATE
+  pass "a declared pause wins over a failed run-step: absorbed into the bounded pause cadence, never re-surfaced every poll"
 }
 
 test_secondmate_paused_resurfaces_in_normal_mode() {
@@ -1125,6 +1220,7 @@ test_classifier_primitives
 test_crew_is_provably_working_classifier
 test_status_is_paused_classifier
 test_crew_absorb_class_classifier
+test_crew_absorb_class_pause_wins_over_failed_run
 test_signal_crew_provably_working_classifier
 test_provably_working_signal_absorbed
 test_turn_ended_provably_working_absorbed
@@ -1138,6 +1234,7 @@ test_wedge_escalation_marks_demand_deep_inspection_after_threshold
 test_wedge_escalation_resets_when_pane_becomes_active
 test_nonterminal_stale_not_working_surfaced
 test_nonterminal_stale_paused_absorbed_then_resurfaced
+test_nonterminal_stale_paused_wins_over_failed_run
 test_secondmate_paused_resurfaces_in_normal_mode
 test_secondmate_nonpaused_stale_remains_suppressed
 test_secondmate_unpause_clears_pause_tracking

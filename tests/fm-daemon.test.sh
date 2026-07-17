@@ -75,6 +75,36 @@ test_afk_start_reclaims_stale_daemon_lock_reused_pid() {
   pass "fm-afk-start.sh reclaims stale daemon locks whose live pid identity no longer matches"
 }
 
+# Upgrade path: a daemon started before the boot-ticks identity recorded the
+# legacy lstart form in its lock. fm-afk-start.sh must keep honoring that live
+# daemon as a refresh instead of lock-clearing it and execing a duplicate.
+test_afk_start_honors_legacy_lstart_daemon_lock() {
+  local dir state lock sleeper_pid identity out status
+  dir=$(make_supercase afk-start-legacy-lstart-lock)
+  state="$dir/state"
+  lock="$state/.supervise-daemon.lock"
+  mkdir -p "$lock"
+  sleep 60 &
+  sleeper_pid=$!
+  printf '%s\n' "$sleeper_pid" > "$lock/pid"
+  identity=$(FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_pid_identity_lstart "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$sleeper_pid") || {
+    kill "$sleeper_pid" 2>/dev/null || true
+    wait "$sleeper_pid" 2>/dev/null || true
+    fail "could not compute the legacy lstart identity for a live holder"
+  }
+  printf '%s\n' "$identity" > "$lock/pid-identity"
+
+  out=$(FM_STATE_OVERRIDE="$state" FM_SUPERVISOR_BACKEND=unsupported "$AFK_START" 2>&1)
+  status=$?
+  kill "$sleeper_pid" 2>/dev/null || true
+  wait "$sleeper_pid" 2>/dev/null || true
+
+  [ "$status" -eq 0 ] || fail "fm-afk-start.sh did not honor a live daemon recorded with the legacy lstart identity: $out"
+  assert_contains "$out" "daemon already running" "fm-afk-start.sh treated a legacy-identity live daemon as stale"
+  assert_not_contains "$out" "starting supervise daemon" "fm-afk-start.sh started a duplicate daemon over a legacy-identity live one"
+  pass "fm-afk-start.sh honors a pre-upgrade lstart daemon-lock identity for a live daemon"
+}
+
 test_daemon_state_root_uses_fm_home() {
   local dir home override out
   dir=$(make_supercase daemon-fm-home)
@@ -1656,6 +1686,7 @@ test_inject_msg_defers_on_dead_shell_unknown() {
 test_afk_start_refuses_when_flag_cannot_be_written
 test_afk_start_ignores_stale_pidfile_without_lock
 test_afk_start_reclaims_stale_daemon_lock_reused_pid
+test_afk_start_honors_legacy_lstart_daemon_lock
 test_daemon_state_root_uses_fm_home
 test_classify_routine_signal_self
 test_classify_terminal_signal_escalates
