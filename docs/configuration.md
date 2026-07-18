@@ -52,6 +52,7 @@ A metadata-routed selector returns the recorded backend target (`terminal=` for 
 Only metadata-routed task selectors carry secondmate-marker and Codex-harness context; explicit endpoint escape hatches do not.
 These five sentences are the single owner of the task-selector vocabulary; backend guides and other documents point here instead of restating the resolution order.
 `fm-teardown.sh <id>` takes a task id directly and uses the same recorded backend target fields after loading `state/<id>.meta`.
+For tmux, crew windows always land in a dedicated session distinct from the one firstmate and the captain sit in, so window cycling or a session restart can never drop the console into a crew worktree: the crew session is `<base>-crews`, where `base` is firstmate's own session name when it runs inside tmux or the literal `firstmate` outside, and `FM_CREW_TMUX_SESSION` overrides the whole name (see [`docs/tmux-backend.md`](tmux-backend.md)).
 Herdr workspaces are derived from `FM_HOME`: the primary home uses `firstmate`, and a secondmate home marked by `.fm-secondmate-home` uses `2ndmate-<secondmate-id>`.
 Spawn, list-live, and recovery paths read that label from the active home, so a secondmate's own crewmates stay inside that secondmate home's herdr space.
 For normal herdr operations, `HERDR_SESSION` selects the named session, but destructive test cleanup must not rely on `HERDR_SESSION` alone.
@@ -333,6 +334,8 @@ FM_DATA_OVERRIDE=        # alternate data dir, mainly for tests
 FM_PROJECTS_OVERRIDE=    # alternate projects dir, mainly for tests
 FM_CONFIG_OVERRIDE=      # alternate config dir, mainly for tests
 FM_BACKEND=             # optional runtime backend override for new spawns; tmux/herdr/zellij/orca/cmux support ship/scout spawns, codex-app is not accepted
+FM_CREW_TMUX_SESSION=   # tmux-only: override the crew session name entirely; absent routes crews to "<base>-crews", base being firstmate's own session name inside tmux or "firstmate" outside (docs/tmux-backend.md)
+FM_SPAWN_WORKTREE_POLL_SECONDS=60  # seconds fm-spawn.sh polls for a provably-correct worktree during spawn discovery; lowered mainly so hermetic tests reach the timeout quickly
 HERDR_SESSION=default  # herdr-only: named session for normal backend ops; not enough for destructive cleanup (docs/herdr-backend.md)
 FM_BACKEND_HERDR_COMPOSER_LINES=20  # herdr-only: tail lines scanned by composer-state guard/fallback paths; idle-baseline submit confirmation uses agent-state
 FM_BACKEND_HERDR_IDLE_RE='^Type a message\.\.\.$'  # herdr-only: empty-composer placeholder regex after shared ghost extraction plus border and prompt stripping

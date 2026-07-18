@@ -26,44 +26,38 @@ This mainly matters as an opt-out of herdr or cmux runtime auto-detection (see [
 Nothing to provision up front.
 The first crewmate spawn creates whatever tmux session and window it needs.
 
-## Run inside tmux for the best experience
+## Crews get their own session, never yours
 
-Launch your harness from inside a tmux session (`tmux new -s firstmate` or similar, then start your agent).
-Every crewmate window then lands in that same session, where you can watch the crew work in real time or type into any window to intervene.
-When following the commands below, use that session's actual name.
-Inside tmux, `tmux display-message -p '#S'` prints it.
+Crewmate windows always land in a dedicated session, separate from the session firstmate (and you) sit in.
+The console must never move into a crew window: if crews shared your session, window cycling or a session restart could drop your console into a crew worktree.
+The crew session name is `<base>-crews`, where `base` is firstmate's own session name when it runs inside tmux, or the literal `firstmate` when it runs outside tmux.
+So launching your harness inside a session named `firstmate` routes crews to `firstmate-crews`, and launching outside tmux still routes them to `firstmate-crews`, created detached on first use.
+Set `FM_CREW_TMUX_SESSION` to override the crew session name entirely.
 
-## Outside tmux: the detached `firstmate` session
-
-If you launch your harness outside of tmux, crewmate windows land in a detached session named `firstmate`, created on first use.
-Attach to it any time with:
-
-```sh
-tmux attach -t firstmate
-```
+Inside tmux, `tmux display-message -p '#S'` prints your own session name; append `-crews` to find the crew session.
 
 ## Watching and typing into crew windows
 
-Once attached, each crewmate is its own window named `fm-<id>`:
+Attach to the crew session, where each crewmate is its own window named `fm-<id>`:
 
 ```sh
-tmux list-windows -t <session-name>          # see every crew window
-tmux select-window -t <session-name>:fm-<id> # jump to one, or use ctrl-b <n>
+tmux attach -t <base>-crews                    # e.g. firstmate-crews
+tmux list-windows -t <base>-crews              # see every crew window
+tmux select-window -t <base>-crews:fm-<id>     # jump to one, or use ctrl-b <n>
 ```
 
-Use the current tmux session name when firstmate was launched inside tmux; use `firstmate` only for the detached outside-tmux path.
 Typing directly into an attached window is authoritative direct intervention - the first mate treats it the same as any other captain instruction and reconciles at the next heartbeat.
 You do not need to attach at all for routine supervision: from an active firstmate session, the first mate reads crew windows itself with `bin/fm-peek.sh fm-<id>` (a bounded, read-only capture) and steers a crew with `FM_HOME=<this-firstmate-home> bin/fm-send.sh fm-<id> "<text>"` unless `FM_HOME` is already set to the active firstmate home.
 
 ## Verifying it works
 
-Ask the first mate for any small piece of work, or spawn a trivial scout task, and confirm a new window shows up:
+Ask the first mate for any small piece of work, or spawn a trivial scout task, and confirm a new window shows up in the crew session:
 
 ```sh
-tmux list-windows -t <session-name>
+tmux list-windows -t <base>-crews
 ```
 
-Use the current tmux session name for the run-inside-tmux path, or `firstmate` for the detached outside-tmux path.
+`base` is your own session name when firstmate runs inside tmux, or `firstmate` outside tmux, so the crew session is `firstmate-crews` in the common case.
 You should see a `fm-<id>` window for the task, live and updating as the crewmate works.
 
 ## Agent liveness probe

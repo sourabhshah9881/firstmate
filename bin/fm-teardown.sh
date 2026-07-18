@@ -176,6 +176,66 @@ remove_grok_turnend_auth() {
   rm -f "$hooks_dir/$token"
 }
 
+# The absolute turn-ended path fm-spawn baked into this task's claude Stop hook.
+# STATE_REAL mirrors fm-spawn's own `cd "$STATE" && pwd -P`, so the expected hook
+# content below is byte-identical to what the spawn wrote.
+STATE_REAL=$(cd "$STATE" 2>/dev/null && pwd -P) || STATE_REAL=$STATE
+TURNEND_PATH="$STATE_REAL/$ID.turn-ended"
+
+# Remove a claude turn-end Stop hook fm-spawn installed for THIS task at
+# <dir>/.claude/settings.local.json, but ONLY when the file's content is exactly
+# the hook the spawn wrote (a Stop hook that touches this task's turn-ended file).
+# The guard matters because a mis-recorded worktree (fm-spawn's server-cwd race,
+# now fixed) could install this hook into a real checkout - the primary or a
+# foreign fleet home - whose .claude/settings.local.json may hold the captain's
+# own settings. Content-matching removes only our own mis-installed hook and never
+# a captain file that happens to share the name. A worktree the spawn wrote fresh
+# always matches, so the normal-path cleanup is unchanged.
+remove_our_claude_stop_hook() {  # <dir>
+  local dir=$1 f expected
+  [ -n "$dir" ] || return 0
+  f="$dir/.claude/settings.local.json"
+  [ -f "$f" ] || return 0
+  expected=$(printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"touch '\''%s'\''"}]}]}}' "$TURNEND_PATH")
+  if [ "$(cat "$f" 2>/dev/null)" = "$expected" ]; then
+    rm -f "$f"
+  fi
+}
+
+# Same content-exact guard as remove_our_claude_stop_hook, for the opencode
+# turn-end plugin fm-spawn installs at <dir>/.opencode/plugins/fm-turn-end.js.
+remove_our_opencode_hook() {  # <dir>
+  local dir=$1 f expected
+  [ -n "$dir" ] || return 0
+  f="$dir/.opencode/plugins/fm-turn-end.js"
+  [ -f "$f" ] || return 0
+  # shellcheck disable=SC2016  # single quotes are deliberate: the $ and backticks are literal plugin text, matched byte-for-byte against what fm-spawn wrote.
+  expected=$(printf 'export const FmTurnEnd = async ({ $ }) => ({\n  event: async ({ event }) => {\n    if (event.type === "session.idle") await $`touch %s`\n  },\n})' "$TURNEND_PATH")
+  if [ "$(cat "$f" 2>/dev/null)" = "$expected" ]; then
+    rm -f "$f"
+  fi
+}
+
+# Same content-exact guard, for the grok worktree pointer fm-spawn writes at
+# <dir>/.fm-grok-turnend as a single "token=<token>" line, where <token> is this
+# task's grok-turnend-token. The global auth file it points at is reclaimed
+# separately by remove_grok_turnend_auth.
+remove_our_grok_pointer() {  # <dir>
+  local dir=$1 f token
+  [ -n "$dir" ] || return 0
+  f="$dir/.fm-grok-turnend"
+  [ -f "$f" ] || return 0
+  token=$(cat "$STATE/$ID.grok-turnend-token" 2>/dev/null || true)
+  case "$token" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  if [ "$(cat "$f" 2>/dev/null)" = "token=$token" ]; then
+    rm -f "$f"
+  fi
+}
+# pi and codex crew tasks install no worktree-resident turn-end file (pi's
+# extension lives at state/<id>.pi-ext.ts, removed by the state cleanup below;
+# codex's turn-end rides the launch command), so there is nothing to sweep for
+# them.
+
 # Resolve the PR number for a worktree branch via gh-axi. Echoes the number on a
 # single match and returns 0; returns non-zero on no match or any lookup failure,
 # so the caller treats it as "no PR found" (fail-safe).
@@ -1003,7 +1063,8 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
         git -C "$WT" branch -D "$branch" >/dev/null 2>&1 || true
       fi
     fi
-    rm -f "$WT/.claude/settings.local.json" "$WT/.opencode/plugins/fm-turn-end.js" "$WT/.fm-grok-turnend"
+    remove_our_claude_stop_hook "$WT"
+    rm -f "$WT/.opencode/plugins/fm-turn-end.js" "$WT/.fm-grok-turnend"
   fi
   [ -z "$T_ORCA" ] || fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" 2>/dev/null || true
   fm_backend_remove_worktree "$BACKEND" "$ORCA_WORKTREE_ID"
@@ -1015,7 +1076,8 @@ elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
     fi
   fi
   # Remove our hook file so a reused pool worktree cannot fire signals for a dead task.
-  rm -f "$WT/.claude/settings.local.json" "$WT/.opencode/plugins/fm-turn-end.js" "$WT/.fm-grok-turnend"
+  remove_our_claude_stop_hook "$WT"
+  rm -f "$WT/.opencode/plugins/fm-turn-end.js" "$WT/.fm-grok-turnend"
   # Kills remaining processes in the worktree (including the agent), resets, returns
   # to pool. treehouse resolves the pool from the working directory, so run it from
   # the project. teardown_treehouse_return tolerates transient and stale git locks
@@ -1037,6 +1099,20 @@ if [ "$KIND" = secondmate ]; then
   [ -n "$HOME_PATH" ] || HOME_PATH=$WT
   remove_firstmate_home "$HOME_PATH" "secondmate home" "$ID"
   remove_secondmate_registry_entry "$ID"
+fi
+# Sweep the primary checkouts for any turn-end hook this task's spawn mis-installed
+# into them (the server-cwd worktree-discovery race, now fixed in fm-spawn) - claude,
+# opencode, and the grok pointer alike. Each content guard removes only our own exact
+# hook, so a captain file at the same path is never touched; a clean fleet is a no-op.
+# Covers a hook stranded in the project's own checkout or in the firstmate repo root,
+# which no per-worktree cleanup above would reach.
+if [ "$KIND" != secondmate ]; then
+  remove_our_claude_stop_hook "$PROJ"
+  remove_our_claude_stop_hook "$FM_ROOT"
+  remove_our_opencode_hook "$PROJ"
+  remove_our_opencode_hook "$FM_ROOT"
+  remove_our_grok_pointer "$PROJ"
+  remove_our_grok_pointer "$FM_ROOT"
 fi
 remove_grok_turnend_auth "$STATE" "$ID"
 fm_backend_clear_transition "$BACKEND" "$STATE" "$T" || true
