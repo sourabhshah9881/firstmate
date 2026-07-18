@@ -605,10 +605,20 @@ fm_afk_launch_stop() {
 
 fm_afk_launch_main() {
   local result
-  fm_afk_launch_lock_acquire || return 1
+  # Install the signal traps BEFORE acquiring the lock. Acquisition creates the
+  # lock directory and then spends real time computing the pid identity (which
+  # forks a process); a TERM arriving in that window would otherwise terminate
+  # the launcher with the default disposition and orphan the lock. With the
+  # traps set first, a TERM converts to `exit 143`, and the EXIT trap releases
+  # the lock - the pid file is written before the identity computation, so the
+  # release matches this process.
   trap fm_afk_launch_lock_release EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  if ! fm_afk_launch_lock_acquire; then
+    trap - EXIT INT TERM
+    return 1
+  fi
   case "${1:-start}" in
     start) fm_afk_launch_start ;;
     start-native) fm_afk_launch_start_native ;;
