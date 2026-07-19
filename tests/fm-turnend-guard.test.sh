@@ -204,18 +204,28 @@ test_hook_silent_when_no_work_in_flight() {
   pass "fm-turnend-guard: silent no-op with nothing in flight"
 }
 
-test_hook_blocks_when_fresh_beacon_has_no_live_lock() {
+# A fresh beacon with no live watcher lock is the transient re-arm gap: the
+# event-driven watcher just exited on a wake and the re-armed one has not yet
+# taken the lock. The hook suppresses that momentary gap while the beacon is
+# inside FM_GUARD_TRANSIENT_GRACE, then blocks once the beacon ages past it,
+# because a truly-gone watcher stops advancing the beacon - the hours-blind
+# protection is intact.
+test_hook_suppresses_transient_gap_then_blocks_without_live_lock() {
   local dir out status
   dir=$(make_primary_dir "$TMP_ROOT/hook-fresh-no-lock")
   : > "$dir/state/task1.meta"
   touch "$dir/state/.last-watcher-beat"
   out=$(run_hook "$dir" false); status=$?
-  expect_code 2 "$status" "hook must block when a fresh beacon has no live watcher lock"
+  expect_code 0 "$status" "hook must suppress the transient re-arm gap while the beacon is fresh"
+  [ -z "$out" ] || fail "hook alarmed during the transient re-arm grace: $out"
+  touch -t 202001010000 "$dir/state/.last-watcher-beat"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 2 "$status" "hook must block once a stale beacon proves no live watcher lock"
   assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
-  pass "fm-turnend-guard: blocks when a fresh beacon has no live watcher lock"
+  pass "fm-turnend-guard: transient re-arm gap suppressed while fresh, blocks once stale with no live lock"
 }
 
-test_hook_blocks_when_dead_lock_has_fresh_beacon() {
+test_hook_suppresses_transient_gap_then_blocks_with_dead_lock() {
   local dir dead out status
   dir=$(make_primary_dir "$TMP_ROOT/hook-dead-lock-fresh")
   dead=$(nonexistent_pid)
@@ -223,9 +233,13 @@ test_hook_blocks_when_dead_lock_has_fresh_beacon() {
   record_watcher_lock "$dir" "$dead" "dead watcher identity"
   touch "$dir/state/.last-watcher-beat"
   out=$(run_hook "$dir" false); status=$?
-  expect_code 2 "$status" "hook must block when the watcher lock pid is dead despite a fresh beacon"
+  expect_code 0 "$status" "hook must suppress a dead lock while the beacon is still fresh (re-arm in flight)"
+  [ -z "$out" ] || fail "hook alarmed during the transient re-arm grace with a dead lock: $out"
+  touch -t 202001010000 "$dir/state/.last-watcher-beat"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 2 "$status" "hook must block when the watcher lock pid is dead and the beacon is stale"
   assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
-  pass "fm-turnend-guard: blocks on a dead watcher lock even when the beacon is fresh"
+  pass "fm-turnend-guard: dead watcher lock suppressed transiently, blocks once the beacon goes stale"
 }
 
 test_hook_silent_with_live_lock_and_fresh_beacon() {
@@ -533,7 +547,10 @@ test_hook_secondmate_reinvoke_recovery_loop() {
   wait "$pid" 2>/dev/null || true
   rm -rf "$dir/state/.watch.lock"
   : > "$dir/state/child2.meta"
-  touch "$dir/state/.last-watcher-beat"
+  # The exited watcher stops advancing the beacon, so by the recovery turn it has
+  # aged past the transient re-arm grace: this is a genuine outage, not a momentary
+  # re-arm gap, and the guard must force the re-arm.
+  touch -t 202001010000 "$dir/state/.last-watcher-beat"
   out=$(run_hook "$dir" false); status=$?
   expect_code 2 "$status" "secondmate recovery turn must not end blind after the watcher exits (Stop #2)"
   assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
@@ -1007,8 +1024,8 @@ test_predicate_unhealthy_stale_beacon
 test_predicate_healthy_fresh_beacon
 test_predicate_queue_pending_flag
 test_hook_silent_when_no_work_in_flight
-test_hook_blocks_when_fresh_beacon_has_no_live_lock
-test_hook_blocks_when_dead_lock_has_fresh_beacon
+test_hook_suppresses_transient_gap_then_blocks_without_live_lock
+test_hook_suppresses_transient_gap_then_blocks_with_dead_lock
 test_hook_silent_with_live_lock_and_fresh_beacon
 test_hook_blocks_with_live_lock_and_stale_beacon
 test_hook_immune_to_wall_clock_steps
