@@ -97,6 +97,35 @@ fm_pid_identity_matches() {
   [ "$current" = "$recorded" ]
 }
 
+# True when two paths are the same string OR resolve to the same physical path.
+# The watcher lock records the home/watcher-path in whatever form the arming
+# caller saw (the arm records the real path via pwd), while the turn-end guard
+# runs under the Claude hook's CLAUDE_PROJECT_DIR, which can be a compat symlink
+# (e.g. /var/projects/firstmate -> firstmate-personal). An exact-string compare
+# then rejects a genuinely healthy watcher. Resolve both sides physically before
+# comparing so symlink-equivalent invocations still match. Handles dirs (home)
+# and files (watcher-path) alike; falls back to the raw value when a side cannot
+# be resolved (e.g. a since-removed path), preserving the old strict behavior.
+fm_same_path_or_symlink() {  # <a> <b>
+  [ "$1" = "$2" ] && return 0
+  local a=$1 b=$2 ra rb ad an bd bn
+  if [ -d "$a" ]; then
+    ra=$(cd "$a" 2>/dev/null && pwd -P) || ra=$a
+  else
+    ad=$(dirname "$a"); an=$(basename "$a")
+    ad=$(cd "$ad" 2>/dev/null && pwd -P) || ad=$(dirname "$a")
+    ra="$ad/$an"
+  fi
+  if [ -d "$b" ]; then
+    rb=$(cd "$b" 2>/dev/null && pwd -P) || rb=$b
+  else
+    bd=$(dirname "$b"); bn=$(basename "$b")
+    bd=$(cd "$bd" 2>/dev/null && pwd -P) || bd=$(dirname "$b")
+    rb="$bd/$bn"
+  fi
+  [ "$ra" = "$rb" ]
+}
+
 fm_path_mtime() {
   if [ "$(uname)" = Darwin ]; then
     stat -f %m "$1" 2>/dev/null
@@ -117,8 +146,8 @@ fm_watcher_lock_matches_pid() {
   lock_home=$(cat "$lockdir/fm-home" 2>/dev/null || true)
   lock_path=$(cat "$lockdir/watcher-path" 2>/dev/null || true)
   lock_identity=$(cat "$lockdir/pid-identity" 2>/dev/null || true)
-  [ "$lock_home" = "$home" ] || return 1
-  [ "$lock_path" = "$watch_path" ] || return 1
+  fm_same_path_or_symlink "$lock_home" "$home" || return 1
+  fm_same_path_or_symlink "$lock_path" "$watch_path" || return 1
   fm_pid_identity_matches "$pid" "$lock_identity"
 }
 

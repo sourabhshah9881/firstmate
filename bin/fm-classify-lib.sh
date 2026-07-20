@@ -52,7 +52,7 @@ FM_CLASSIFY_CAPTAIN_RE_DEFAULT='done:|needs-decision:|blocked:|failed:|PR ready|
 FM_CLASSIFY_PAUSED_VERB_DEFAULT='paused'
 
 # Bounded re-surface cadence for a declared pause. Far longer than the wedge
-# threshold (FM_STALE_ESCALATE_SECS, default 240s) so a deliberate wait is not
+# threshold (FM_STALE_ESCALATE_SECS, default 1800s) so a deliberate wait is not
 # nagged like a wedge, yet finite so a forgotten pause cannot rot invisibly - it
 # re-surfaces once for a recheck every window. One hour by default; both consumers
 # read FM_PAUSE_RESURFACE_SECS with this default so the cadence has one owner.

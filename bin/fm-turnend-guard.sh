@@ -119,6 +119,26 @@ fm_supervision_status "$STATE" "$GRACE"
 [ "$FM_SUP_SUPERVISED" -gt 0 ] || exit 0
 fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" && exit 0
 
+# Transient re-arm gap suppression. The event-driven watcher EXITS on every
+# surfaced wake, and the primary re-arms it as a background task; at the exact
+# turn-end instant the old watcher may have just exited while the re-armed one
+# has not yet acquired the lock. That momentary gap self-heals within seconds
+# and is NOT a blind turn - but firing the alarm on it produced a false
+# "TURN WOULD END BLIND" banner on essentially every turn during active crew
+# phases (pure noise). The liveness beacon is the tell: it is touched every
+# poll, so a FRESH beacon means a watcher was alive a moment ago and a re-arm
+# is in flight. Suppress the alarm while the beacon is within a short transient
+# grace; a genuine sustained outage still surfaces once the beacon ages past it
+# (the beacon of a truly-gone watcher stops advancing). This does NOT weaken the
+# hours-blind protection fm-guard.sh/this hook exist for - that case has a stale
+# beacon. Tunable via FM_GUARD_TRANSIENT_GRACE.
+FM_GUARD_TRANSIENT_GRACE=${FM_GUARD_TRANSIENT_GRACE:-25}
+__beat_age=$(fm_path_age "$STATE/.last-watcher-beat")
+case "$__beat_age" in
+  ''|*[!0-9]*) : ;;
+  *) [ "$__beat_age" -lt "$FM_GUARD_TRANSIENT_GRACE" ] && exit 0 ;;
+esac
+
 afk=0
 [ -e "$STATE/.afk" ] && afk=1
 x_mode=0

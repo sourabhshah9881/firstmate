@@ -33,9 +33,15 @@ A stale beacon blocks even if a watcher pid is still live.
 A fresh leftover beacon blocks if the watcher lock is missing, dead, or identity-mismatched.
 The lock identity is wall-clock independent where `/proc` exists: `bin/fm-wake-lib.sh`'s `fm_pid_identity` owns the mechanism (the boot-tick start counter, with the legacy `lstart` form still accepted for locks recorded before the change).
 That matters because ps derives `lstart` from `/proc/stat`'s btime, which shifts with NTP/WSL2 wall-clock steps - observed 2026-07-16 on a WSL2 claude primary, where this guard blocked nearly every turn end against a genuinely healthy watcher while `fm-guard.sh`'s beacon-only view stayed green.
+The home and watcher-path halves of the check match symlink-equivalent paths, not just exact strings: `bin/fm-wake-lib.sh`'s `fm_same_path_or_symlink` resolves both sides physically before comparing.
+That matters because the arm records the real path while the Claude Stop hook runs under `CLAUDE_PROJECT_DIR`, which can be a compat symlink (e.g. `/var/projects/firstmate` -> `firstmate-personal`); an exact-string compare would otherwise reject a genuinely healthy watcher.
 
 `FM_STATE_OVERRIDE` wins over `FM_HOME/state`, and `FM_HOME` wins over repo-root `state/`.
 `FM_GUARD_GRACE` controls the beacon freshness window and defaults to 300 seconds.
+`FM_GUARD_TRANSIENT_GRACE` suppresses one class of false alarm and defaults to 25 seconds.
+The event-driven watcher exits on every surfaced wake and the primary re-arms it as a background task, so at the turn-end instant the old watcher may have just exited while the re-armed one has not yet acquired the lock.
+A liveness beacon touched within `FM_GUARD_TRANSIENT_GRACE` means a watcher was alive moments ago and a re-arm is in flight, so the guard exits 0 rather than firing a false blind-turn alarm on that self-healing gap.
+A genuine sustained outage still surfaces because the beacon of a truly-gone watcher stops advancing and ages past the transient grace, so the hours-blind protection is unchanged.
 If `jq` is missing or hook stdin is empty, the guard fails open and exits 0 because it cannot safely read loop-guard fields.
 
 ## Harness Integrations
