@@ -93,3 +93,5 @@ The shared no-mistakes gate refusal for fleet lifecycle entrypoints is summarize
 | `fm-x-dismiss.sh`        | Dismiss a skipped X-mode mention at the relay without replying                       |
 | `fm-x-link.sh`           | Link a spawned task to its originating X-mode mention in task meta                   |
 | `fm-x-followup.sh`       | Detect, post, and cap completion follow-ups for an X-mode-linked task                |
+| `fm-slack-lib.sh`        | Shared Slack relay config resolution and parked-decision context helpers             |
+| `fm-slack-post.sh`       | Post or dry-run preview a captain-facing decision or milestone outcome to Slack      |

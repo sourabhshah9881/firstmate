@@ -264,6 +264,10 @@
       "audience": "operator-current"
     },
     {
+      "path": "docs/slack-backend.md",
+      "audience": "operator-current"
+    },
+    {
       "path": "docs/subagent-guard.md",
       "audience": "maintainer-architecture"
     },

@@ -357,6 +357,14 @@ In dry-run, `fm-x-dismiss.sh` records `{request_id, endpoint:"dismiss"}` to the 
 The live answer and follow-up bodies intentionally stay the same shape, including optional `image`; the relay distinguishes them by endpoint, and dismiss stays `{request_id}`.
 These paths need `jq` to build the JSON payload, but they run before token and network checks, so they need neither `FMX_PAIRING_TOKEN` nor `curl`.
 
+## Slack relay (.env)
+
+The Slack relay mirrors captain-facing decisions and milestone outcomes into a Slack channel.
+It is off unless the firstmate home's gitignored `.env` carries `SLACK_BOT_TOKEN` or `SLACK_WEBHOOK_URL`, and a home without either keeps behaving exactly as it does today.
+`SLACK_BOT_TOKEN` posts through `chat.postMessage` and needs `SLACK_DECISION_CHANNEL`; `SLACK_WEBHOOK_URL` is the simpler fallback transport.
+Environment values win over `.env`, and `FM_SLACK_ENV_FILE` can point a direct client invocation at another `.env`-style file.
+[slack-backend.md](slack-backend.md) is the single owner of the relay's behavior, Slack app setup, consent boundary, and durable state.
+
 ## Environment variables
 
 Runtime tuning via environment variables (defaults shown):
@@ -405,6 +413,13 @@ FMX_DISCORD_REPLY_MAX_CHARS=1900   # Discord reply per-message split budget; val
 FMX_X_THREAD_MAX=25     # maximum messages in one auto-split reply thread
 FMX_FOLLOWUP_MAX_AGE_SECS=604800   # local window for posting X-mode completion follow-ups (7 days)
 FMX_FOLLOWUP_MAX_COUNT=3   # local cap on X-mode completion follow-ups per linked mention
+SLACK_BOT_TOKEN=        # Slack relay bot token; .env opt-in for posting decisions and outcomes (docs/slack-backend.md)
+SLACK_DECISION_CHANNEL= # Slack channel id the bot posts to; required alongside SLACK_BOT_TOKEN
+SLACK_WEBHOOK_URL=      # Slack incoming webhook; simpler fallback transport that returns no message timestamp
+FM_SLACK_ENV_FILE=      # optional alternate .env file for direct Slack client invocations
+FM_SLACK_API_URL=https://slack.com/api   # optional Slack API base override, mainly for tests
+FM_SLACK_DRY_RUN=       # truthy previews Slack posts to state/slack-outbox/ without posting or requiring credentials
+FM_SLACK_CONTEXT_MAX_AGE_SECS=604800   # retention window for parked Slack decision context records (7 days)
 FM_LOCK_STALE_AFTER=2   # seconds before dead-pid lock records can be reclaimed; mid-acquire locks keep at least 2s grace
 FM_GUARD_GRACE=300      # seconds before guard warnings, arm health checks, and the primary turn-end guard treat a watcher beacon as stale
 FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=800   # milliseconds the --claude turn-end guard waits for the Stop auto-arm's claim, health, or fresh rewake epoch before re-blocking

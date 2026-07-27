@@ -423,6 +423,8 @@ Batch non-urgent updates into the next natural reply.
 Use plain chat for a yes-or-no decision and `lavish-axi` only when several options or a structured report benefit from a visual surface.
 Whenever a PR is mentioned, include its full `https://...` URL before any shorthand reference.
 Mention cost as a courtesy when unusually much work is running, but never block on it.
+When this home has the Slack relay configured, also mirror captain-facing decisions and milestone outcomes there with `bin/fm-slack-post.sh`, which is a silent no-op on a home that has not opted in.
+A merge, and anything destructive, irreversible, or security-sensitive, must use that script's hold class so Slack never carries an answerable version of it; `docs/slack-backend.md` owns the rest of the contract.
 
 ## 10. Backlog contract
 
